@@ -145,7 +145,21 @@ bool SyncService::send_record(const SyncRecord& rec) {
     std::string app_id = weread_web_app_id(kUA);
     std::string b = weread_hash_id(rec.book_id);
     std::string c = weread_hash_id(std::to_string(rec.chapter_uid));
+    std::string ps = weread_hash_id(std::to_string(rec.timestamp > 30 ? rec.timestamp - 30 : rec.timestamp));
     std::string pc = weread_hash_id(std::to_string(rec.timestamp));
+    int64_t ts = rec.timestamp * 1000LL;
+    int rn = static_cast<int>((static_cast<uint64_t>(rec.timestamp) * 2654435761ULL) % 1000ULL);
+    int rt = std::max(1, rec.reading_time_delta_sec);
+
+    // Strip internal inline-bold control markers (\x01, \x02) from summary snippet
+    std::string clean_sm;
+    clean_sm.reserve(rec.summary.size());
+    for (char ch : rec.summary) {
+        if (ch != '\x01' && ch != '\x02') clean_sm.push_back(ch);
+    }
+
+    // WeRead /web/book/read requires both sg = sha256(ts + rn + salt) and s = cal_hash(sorted_query)
+    std::string sg = sha256_hex(std::to_string(ts) + std::to_string(rn) + "e5649925");
 
     std::map<std::string, std::string> sign_map = {
         {"appId", app_id},
@@ -156,11 +170,14 @@ bool SyncService::send_record(const SyncRecord& rec) {
         {"ct", std::to_string(rec.timestamp)},
         {"pc", pc},
         {"pr", std::to_string(rec.progress_pct)},
-        {"ps", "weread4kindle"},
-        {"rt", std::to_string(std::max(1, rec.reading_time_delta_sec))},
-        {"sm", rec.summary}
+        {"ps", ps},
+        {"rn", std::to_string(rn)},
+        {"rt", std::to_string(rt)},
+        {"sg", sg},
+        {"sm", clean_sm},
+        {"ts", std::to_string(ts)}
     };
-    std::string sg = weread_sign_params(sign_map);
+    std::string s = weread_cal_hash(weread_sorted_query(sign_map));
 
     Json body = Json::object();
     body["appId"] = app_id;
@@ -171,22 +188,36 @@ bool SyncService::send_record(const SyncRecord& rec) {
     body["ct"] = rec.timestamp;
     body["pc"] = pc;
     body["pr"] = rec.progress_pct;
-    body["ps"] = "weread4kindle";
-    body["rt"] = std::max(1, rec.reading_time_delta_sec);
-    body["sm"] = rec.summary;
+    body["ps"] = ps;
+    body["rn"] = rn;
+    body["rt"] = rt;
+    body["s"] = s;
     body["sg"] = sg;
+    body["sm"] = clean_sm;
+    body["ts"] = ts;
 
-    auto r = http_.post_json("https://weread.qq.com/web/book/read", body.dump());
+    std::string payload = body.dump();
+    auto r = http_.post_json("https://weread.qq.com/web/book/read", payload);
     if (!r.ok()) {
         log_warn("Sync", "POST /web/book/read failed: " + r.error + " http=" + std::to_string(r.status_code));
         return false;
     }
+
     Json resp;
     if (Json::parse(r.body, resp) && resp.is_object()) {
-        if (resp["succ"].as_int(0) == 1 || resp["errCode"].as_int(0) == 0) {
+        int errc = resp["errCode"].as_int(resp["errcode"].as_int(0));
+        if (errc == -2012) {
+            auto rr = http_.post_json("https://weread.qq.com/web/login/renewal", R"({"rq":"%2Fweb%2Fshelf"})");
+            if (rr.ok()) {
+                http_.save_cookies(cfg_.cookies_file());
+                r = http_.post_json("https://weread.qq.com/web/book/read", payload);
+                if (!r.ok() || !Json::parse(r.body, resp) || !resp.is_object()) return false;
+            }
+        }
+        if (resp["succ"].as_int(0) == 1) {
             log_info("Sync", "Synced book=" + rec.book_id + " ch=" + std::to_string(rec.chapter_idx) +
                      " offset=" + std::to_string(rec.chapter_offset) +
-                     " rt=" + std::to_string(rec.reading_time_delta_sec) + "s");
+                     " rt=" + std::to_string(rt) + "s synckey=" + std::to_string(resp["synckey"].as_int64(0)));
             return true;
         }
         log_warn("Sync", "WeRead /web/book/read rejected: " + r.body);

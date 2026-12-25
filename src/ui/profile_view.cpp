@@ -206,7 +206,7 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     }
 
     // Subtle footer version
-    std::string ver = "微信读书 for Kindle · v1.1.0";
+    std::string ver = "微信读书 for Kindle · v1.1.1";
     int vw = font_.measure_width(ver, 22);
     font_.draw_text(canvas, (W - vw) / 2, H - 42, ver, 22, 100);
 

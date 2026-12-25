@@ -21,7 +21,7 @@
 > 前置条件：Kindle 已越狱，并安装了 **Scriptlet / SH_Integration**（支持在书库直接点击 `.sh` 启动）或 **KUAL**。
 
 1. **下载安装包**  
-   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v1.1.0-kindle-voyage.zip` 并解压。
+   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v1.1.1-kindle-voyage.zip` 并解压。
 2. **复制到 Kindle 根目录**  
    用数据线将 Kindle 连接电脑，把解压得到的 `extensions` 和 `documents` 两个文件夹**合并复制到 Kindle 磁盘根目录**（合并文件夹，不会覆盖你原有的书籍或其他插件）。
 3. **打开使用**  
