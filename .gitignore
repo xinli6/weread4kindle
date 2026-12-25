@@ -1,0 +1,10 @@
+build/
+dist/
+*.o
+*.d
+*.png
+!kual/weread4kindle/icon.png
+*.ppm
+.DS_Store
+data/*
+!data/.gitkeep

@@ -1,0 +1,163 @@
+#include "core/config.hpp"
+#include "core/json.hpp"
+#include "render/canvas.hpp"
+#include "render/font_engine.hpp"
+#include "render/paginator.hpp"
+#include "render/qrcode.hpp"
+#include "ui/pinyin_engine.hpp"
+#include "weread/crypto.hpp"
+#include "weread/http_client.hpp"
+#include "weread/sync.hpp"
+#include <cassert>
+#include <iostream>
+#include <string>
+
+#define EXPECT(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " #cond "\n"; \
+        return 1; \
+    } \
+} while (0)
+
+int main() {
+    // 1. JSON parser & serializer
+    {
+        wr::Json j;
+        std::string err;
+        EXPECT(wr::Json::parse(R"({"title":"三体\u0020II","progress":42,"ok":true,"arr":[1,2,3]})", j, &err));
+        EXPECT(j["title"].as_string() == "三体 II");
+        EXPECT(j["progress"].as_int() == 42);
+        EXPECT(j["ok"].as_bool() == true);
+        EXPECT(j["arr"].size() == 3);
+        wr::Json j2;
+        EXPECT(wr::Json::parse(j.dump(), j2));
+        EXPECT(j2["title"].as_string() == "三体 II");
+    }
+
+    // 2. MD5 & SHA-256 standard vectors
+    {
+        EXPECT(wr::md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e");
+        EXPECT(wr::md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72");
+        EXPECT(wr::sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        EXPECT(wr::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    // 3. WeRead ID hash, 0x15051505 sign, WebAppID & SHA-256 signature
+    {
+        EXPECT(wr::weread_hash_id("43208843") == "c9c321c07293508bc9c79df");
+        EXPECT(wr::weread_hash_id("2") == "c81322c012c81e728d9d180");
+        EXPECT(wr::weread_hash_id("119") == "07e323f027707e1cd7dc674");
+
+        std::string ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0";
+        EXPECT(wr::weread_web_app_id(ua) == "wb115321887466h529830856");
+
+        std::map<std::string, std::string> p = {
+            {"b", "x"}, {"c", "y"}, {"r", "1"}, {"ct", "1700000000"},
+            {"ps", "z"}, {"pc", "q"}, {"sc", "1"}, {"prevChapter", "false"}, {"st", "0"}
+        };
+        EXPECT(wr::weread_cal_hash(wr::weread_sorted_query(p)) == "1f5e5484");
+
+        std::string sg = wr::weread_sign_params({{"b", "c9c321c07293508bc9c79df"}, {"ci", "1"}, {"rt", "30"}});
+        EXPECT(sg.size() == 64);
+    }
+
+    // 4. QR Code encoding for WeRead login URL
+    {
+        wr::QrCode qr;
+        EXPECT(wr::QrCode::encode_text("https://weread.qq.com/web/confirm?pf=2&uid=2f8c0f75-cbcb-4d43-91c9-515849c530b3", qr));
+        EXPECT(qr.size() >= 33);
+        wr::Canvas c(600, 600);
+        c.clear(255);
+        qr.draw(c, 300, 300, 480);
+        int dark_pixels = 0;
+        for (int i = 0; i < 600 * 600; ++i) {
+            if (c.data()[i] == 0) ++dark_pixels;
+        }
+        EXPECT(dark_pixels > 5000);
+    }
+
+    // 5. HTML -> Structured Blocks (Text + Images) & Chinese Paginator
+    {
+        std::string html = "<style>body{color:red}</style><h1>第一章 科学边界</h1>"
+                           "<p>汪淼觉得，来找他的这四个人是一个奇怪的组合&nbsp;。</p>"
+                           "<img orgwidth=\"360\" orgheight=\"247\" src=\"https://res.weread.qq.com/wrepub/epub_573977_10\" />"
+                           "<p>两天后，他又看到了那串倒计时。</p>";
+        auto blocks = wr::Paginator::html_to_blocks(html, "573977");
+        EXPECT(blocks.size() == 4);
+        EXPECT(blocks[0].kind == wr::ContentBlock::Kind::Paragraph && blocks[0].text == "第一章 科学边界");
+        EXPECT(blocks[2].kind == wr::ContentBlock::Kind::Image);
+        EXPECT(blocks[2].image_url == "https://res.weread.qq.com/wrepub/epub_573977_10");
+        EXPECT(blocks[2].orig_w == 360 && blocks[2].orig_h == 247);
+
+        wr::FontEngine font;
+        font.init();
+        wr::PageMetrics m;
+        m.page_width = 1072;
+        m.page_height = 1448;
+        m.font_size = 34;
+
+        auto img_pages = wr::Paginator::paginate_blocks("第一章", blocks, font, m);
+        EXPECT(!img_pages.empty());
+        EXPECT(img_pages[0].images.size() == 1);
+
+        // Verify duplicate chapter heading deduplication & inline bold extraction
+        auto dedup_pages = wr::Paginator::paginate_blocks("第一章 科学边界", blocks, font, m);
+        EXPECT(!dedup_pages.empty());
+        EXPECT(dedup_pages[0].lines.size() >= 2);
+        EXPECT(dedup_pages[0].lines[0].text == "第一章 科学边界");
+        EXPECT(dedup_pages[0].lines[1].text.find("第一章 科学边界") == std::string::npos);
+
+        auto bold_blocks = wr::Paginator::html_to_blocks("<p>普通文本<b>粗体内容</b>结尾</p>");
+        EXPECT(bold_blocks.size() == 1);
+        EXPECT(bold_blocks[0].text.find('\x01') != std::string::npos);
+        EXPECT(bold_blocks[0].text.find('\x02') != std::string::npos);
+
+        std::vector<std::string> long_paras;
+        for (int i = 0; i < 40; ++i) {
+            long_paras.push_back("这是一段用于测试 Kindle Voyage 墨水屏中文排版与分页引擎的示例文本，包含标点符号，确保避头尾规则与多页切分正常工作。");
+        }
+        auto pages = wr::Paginator::paginate("第一章 科学边界", long_paras, font, m);
+        EXPECT(pages.size() >= 2);
+        EXPECT(pages[0].start_char_offset == 0);
+        EXPECT(pages[1].start_char_offset == pages[0].end_char_offset);
+    }
+
+    // 6. Reading timer & idle timeout logic
+    {
+        wr::AppConfig cfg;
+        cfg.data_dir = "/tmp/weread4kindle_test";
+        cfg.idle_timeout_sec = 10;
+        cfg.sync_interval_sec = 9999; // prevent network call during unit test
+        wr::HttpClient http;
+        wr::SyncService sync(http, cfg);
+
+        sync.start_reading("3300024604", 10, 1, 0, 5, "snippet");
+        int64_t t = 1700000000;
+        sync.on_user_activity(t);
+        sync.tick(t);
+        sync.tick(t + 5);
+        sync.tick(t + 10);
+        EXPECT(sync.total_session_seconds() == 10);
+
+        // Idle past timeout (10s) -> should stop accumulating
+        sync.tick(t + 15);
+        EXPECT(sync.total_session_seconds() == 10);
+    }
+
+    // 7. AOSP Google Pinyin full-sentence & initial-letter decoding
+    {
+        wr::PinyinEngine py;
+        EXPECT(py.init("data"));
+        std::string seg;
+        std::vector<std::string> cands;
+        py.query("santi", seg, cands, 10);
+        EXPECT(!cands.empty());
+        EXPECT(seg == "san'ti");
+
+        py.query("fcr", seg, cands, 10);
+        EXPECT(!cands.empty());
+    }
+
+    std::cout << "ALL UNIT TESTS PASSED!\n";
+    return 0;
+}

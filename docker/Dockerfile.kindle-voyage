@@ -1,0 +1,125 @@
+# Static ARMv7 softfp (arm-linux-musleabi) cross-compiler for Kindle Voyage (firmware 5.13.x, Linux 3.0.35)
+# Produces a single zero-dependency static binary with FreeType2 + libcurl + mbedTLS + zlib.
+FROM --platform=linux/amd64 public.ecr.aws/ubuntu/ubuntu:22.04 AS toolchain
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    git \
+    ninja-build \
+    pkg-config \
+    python3 \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install musl.cc arm-linux-musleabi cross toolchain (soft-float ABI matching Kindle Voyage)
+WORKDIR /opt
+RUN curl -fsSL https://musl.cc/arm-linux-musleabi-cross.tgz -o toolchain.tgz \
+    && tar -xzf toolchain.tgz \
+    && rm toolchain.tgz
+
+ENV PATH="/opt/arm-linux-musleabi-cross/bin:${PATH}"
+ENV SYSROOT="/opt/arm-linux-musleabi-cross/arm-linux-musleabi"
+ENV CC="arm-linux-musleabi-gcc"
+ENV CXX="arm-linux-musleabi-g++"
+ENV AR="arm-linux-musleabi-ar"
+ENV RANLIB="arm-linux-musleabi-ranlib"
+ENV COMMON_FLAGS="-Os -march=armv7-a -mfloat-abi=soft -pipe -ffunction-sections -fdata-sections"
+
+WORKDIR /deps
+
+# 1. zlib (static)
+RUN curl -fsSL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz -o zlib.tar.gz \
+    && tar -xzf zlib.tar.gz && cd zlib-1.3.1 \
+    && CHOST=arm-linux-musleabi CFLAGS="${COMMON_FLAGS}" ./configure --prefix=${SYSROOT} --static \
+    && make -j$(nproc) && make install \
+    && cd /deps && rm -rf zlib*
+
+# 2. FreeType2 (static, no harfbuzz/png/brotli needed for clean grayscale E-Ink rendering)
+RUN curl -fsSL https://download.savannah.gnu.org/releases/freetype/freetype-2.13.2.tar.xz -o ft.tar.xz \
+    && tar -xJf ft.tar.xz && cd freetype-2.13.2 \
+    && CFLAGS="${COMMON_FLAGS}" ./configure \
+        --host=arm-linux-musleabi \
+        --prefix=${SYSROOT} \
+        --enable-static --disable-shared \
+        --with-zlib=yes --with-bzip2=no --with-png=no --with-harfbuzz=no --with-brotli=no \
+    && make -j$(nproc) && make install \
+    && cd /deps && rm -rf freetype* ft.tar.xz
+
+# 3. mbedTLS 3.6 (static TLS backend for libcurl)
+RUN curl -fsSL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2 -o mbedtls.tar.bz2 \
+    && tar -xjf mbedtls.tar.bz2 && cd mbedtls-3.6.2 \
+    && cmake -B build -G Ninja \
+        -DCMAKE_SYSTEM_NAME=Linux \
+        -DCMAKE_SYSTEM_PROCESSOR=arm \
+        -DCMAKE_C_COMPILER=${CC} \
+        -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
+        -DCMAKE_INSTALL_PREFIX=${SYSROOT} \
+        -DENABLE_TESTING=OFF \
+        -DENABLE_PROGRAMS=OFF \
+        -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+        -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+    && cmake --build build -j$(nproc) \
+    && cmake --install build \
+    && cd /deps && rm -rf mbedtls*
+
+# 4. libcurl (static, HTTPS via mbedTLS + zlib)
+RUN curl -fsSL https://github.com/curl/curl/releases/download/curl-8_11_1/curl-8.11.1.tar.xz -o curl.tar.xz \
+    && tar -xJf curl.tar.xz && cd curl-8.11.1 \
+    && CFLAGS="${COMMON_FLAGS} -I${SYSROOT}/include" \
+       LDFLAGS="-L${SYSROOT}/lib" \
+       LIBS="-lmbedtls -lmbedx509 -lmbedcrypto -lz" \
+       ./configure \
+        --host=arm-linux-musleabi \
+        --prefix=${SYSROOT} \
+        --enable-static --disable-shared \
+        --with-mbedtls=${SYSROOT} \
+        --with-zlib=${SYSROOT} \
+        --without-libpsl --without-libidn2 --without-nghttp2 --without-zstd --without-brotli \
+        --disable-ldap --disable-ldaps --disable-rtsp --disable-dict --disable-telnet \
+        --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp \
+        --disable-gopher --disable-mqtt --disable-manual --disable-docs \
+    && make -j$(nproc) && make install \
+    && cd /deps && rm -rf curl*
+
+# Build weread4kindle
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY third_party ./third_party
+COPY src ./src
+COPY tests ./tests
+
+RUN mkdir -p build && cd build && \
+    ${CXX} -std=c++11 ${COMMON_FLAGS} -w -I/src/third_party/googlepinyin/include -c /src/third_party/googlepinyin/src/*.cpp && \
+    ${CXX} -std=c++17 ${COMMON_FLAGS} -static -DTARGET_KINDLE=1 -DHAVE_FREETYPE=1 \
+    -I/src/src -I/src/third_party/googlepinyin/include -I${SYSROOT}/include -I${SYSROOT}/include/freetype2 \
+    /src/src/main.cpp \
+    /src/src/core/log.cpp \
+    /src/src/core/config.cpp \
+    /src/src/core/json.cpp \
+    /src/src/render/canvas.cpp \
+    /src/src/render/image.cpp \
+    /src/src/render/qrcode.cpp \
+    /src/src/render/font_engine.cpp \
+    /src/src/render/paginator.cpp \
+    /src/src/weread/crypto.cpp \
+    /src/src/weread/http_client.cpp \
+    /src/src/weread/auth.cpp \
+    /src/src/weread/api.cpp \
+    /src/src/weread/sync.cpp \
+    /src/src/ui/app.cpp \
+    /src/src/ui/login_view.cpp \
+    /src/src/ui/pinyin_engine.cpp \
+    /src/src/ui/search_view.cpp \
+    /src/src/ui/shelf_view.cpp \
+    /src/src/ui/reader_view.cpp \
+    /src/src/hal/kindle_display.cpp \
+    /src/src/hal/kindle_input.cpp \
+    *.o \
+    -L${SYSROOT}/lib \
+    -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lfreetype -lz -lpthread \
+    -Wl,--gc-sections -s \
+    -o /src/build/weread4kindle

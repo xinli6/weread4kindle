@@ -1,0 +1,74 @@
+#pragma once
+#include "core/config.hpp"
+#include "weread/http_client.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace wr {
+
+struct SyncRecord {
+    std::string book_id;
+    int chapter_uid = 0;
+    int chapter_idx = 0;
+    int chapter_offset = 0;
+    int progress_pct = 0;
+    int reading_time_delta_sec = 0;
+    int64_t timestamp = 0;
+    std::string summary;
+};
+
+class SyncService {
+public:
+    SyncService(HttpClient& http, const AppConfig& cfg);
+
+    // Reading session lifecycle
+    void start_reading(const std::string& book_id, int chapter_uid, int chapter_idx,
+                       int chapter_offset, int progress_pct, const std::string& summary);
+    void update_position(int chapter_uid, int chapter_idx, int chapter_offset,
+                         int progress_pct, const std::string& summary);
+
+    // Call periodically (e.g., every 1s in main loop) to accumulate active reading time
+    // and trigger periodic syncs.
+    void tick(int64_t now_epoch_sec);
+
+    void on_user_activity(int64_t now_epoch_sec);
+    void on_sleep(int64_t now_epoch_sec);
+    void on_wake(int64_t now_epoch_sec);
+
+    // Force immediate sync (e.g., chapter change, exit book, manual sync button)
+    bool sync_now(int64_t now_epoch_sec);
+    int flush_offline_queue();
+
+    int total_session_seconds() const { return total_session_sec_; }
+    int pending_queue_size() const { return static_cast<int>(offline_queue_.size()); }
+    const std::string& last_sync_status() const { return last_status_; }
+
+private:
+    bool send_record(const SyncRecord& rec);
+    void load_queue();
+    void save_queue() const;
+
+    HttpClient& http_;
+    const AppConfig& cfg_;
+
+    bool active_ = false;
+    bool sleeping_ = false;
+    std::string book_id_;
+    int chapter_uid_ = 0;
+    int chapter_idx_ = 0;
+    int chapter_offset_ = 0;
+    int progress_pct_ = 0;
+    std::string summary_;
+
+    int64_t last_tick_sec_ = 0;
+    int64_t last_activity_sec_ = 0;
+    int64_t last_sync_sec_ = 0;
+    int pending_read_sec_ = 0;
+    int total_session_sec_ = 0;
+
+    std::vector<SyncRecord> offline_queue_;
+    std::string last_status_ = "未同步";
+};
+
+} // namespace wr

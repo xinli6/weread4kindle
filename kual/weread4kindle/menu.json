@@ -1,0 +1,22 @@
+{
+    "items": [
+        {
+            "name": "微信读书",
+            "priority": 1,
+            "items": [
+                {
+                    "name": "启动微信读书",
+                    "priority": 1,
+                    "action": "sh ./bin/start.sh",
+                    "exitmenu": true
+                },
+                {
+                    "name": "清除登录信息 (重新扫码)",
+                    "priority": 2,
+                    "action": "rm -f /mnt/us/weread4kindle/cookies.json",
+                    "exitmenu": false
+                }
+            ]
+        }
+    ]
+}

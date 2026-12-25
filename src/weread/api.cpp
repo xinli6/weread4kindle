@@ -1,0 +1,834 @@
+#include "weread/api.hpp"
+#include "core/json.hpp"
+#include "core/log.hpp"
+#include "render/paginator.hpp"
+#include "weread/crypto.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <zlib.h>
+
+namespace wr {
+
+namespace {
+bool file_nonempty(const std::string& p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 && st.st_size > 0;
+}
+} // namespace
+
+WeReadApi::WeReadApi(HttpClient& http, const AppConfig& cfg)
+    : http_(http), cfg_(cfg) {}
+
+bool WeReadApi::try_renew_session() {
+    auto r = http_.post_json("https://weread.qq.com/web/login/renewal", R"({"rq":"%2Fweb%2Fshelf"})");
+    if (r.ok()) {
+        http_.save_cookies(cfg_.cookies_file());
+        log_info("WeReadApi", "Auto-renewed WeRead session on -2012");
+        return true;
+    }
+    return false;
+}
+
+std::string WeReadApi::chapter_cache_path(const std::string& book_id, int chapter_uid) const {
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    return dir + "/ch_" + std::to_string(chapter_uid) + ".html";
+}
+
+std::string WeReadApi::chapters_meta_path(const std::string& book_id) const {
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    return dir + "/chapters.json";
+}
+
+std::string WeReadApi::image_cache_path(const std::string& book_id, const std::string& url) const {
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    return dir + "/img_" + md5_hex(url) + ".bin";
+}
+
+bool WeReadApi::is_chapter_cached(const std::string& book_id, int chapter_uid) const {
+    return file_nonempty(cfg_.cache_dir() + "/" + book_id + "/ch_" + std::to_string(chapter_uid) + ".html");
+}
+
+int WeReadApi::count_cached_chapters(const std::string& book_id, const std::vector<ChapterInfo>& chapters) const {
+    int count = 0;
+    for (const auto& ch : chapters) {
+        if (is_chapter_cached(book_id, ch.chapter_uid)) ++count;
+    }
+    return count;
+}
+
+bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err) {
+    std::string cache_file = cfg_.data_dir + "/bookshelf_cache.json";
+    auto r = http_.get("https://weread.qq.com/web/shelf/sync");
+    std::string raw_json;
+    bool from_cache = false;
+
+    if (r.ok()) {
+        raw_json = r.body;
+    } else {
+        // Offline fallback: load cached bookshelf so downloaded books remain readable without Wi-Fi
+        std::ifstream ifs(cache_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            raw_json = ss.str();
+            from_cache = !raw_json.empty();
+            if (from_cache) log_info("WeReadApi", "Offline mode: loaded bookshelf from cache");
+        }
+        if (!from_cache) {
+            if (err) *err = "Bookshelf request failed: " + (r.error.empty() ? std::to_string(r.status_code) : r.error);
+            return false;
+        }
+    }
+
+    Json j;
+    std::string jerr;
+    if (!Json::parse(raw_json, j, &jerr) || !j.is_object()) {
+        if (err) *err = "Invalid bookshelf JSON: " + jerr;
+        return false;
+    }
+    if (j["errCode"].as_int(0) == -2012 || j["errcode"].as_int(0) == -2012) {
+        if (!from_cache && try_renew_session()) {
+            r = http_.get("https://weread.qq.com/web/shelf/sync");
+            if (r.ok() && Json::parse(r.body, j, &jerr) && j.is_object() &&
+                j["errCode"].as_int(0) != -2012 && j["errcode"].as_int(0) != -2012) {
+                raw_json = r.body;
+            }
+        }
+    }
+    if (j["errCode"].as_int(0) == -2012 || j["errcode"].as_int(0) == -2012) {
+        if (err) *err = "Session expired (-2012)";
+        return false;
+    }
+
+    if (!from_cache) {
+        std::ofstream ofs(cache_file);
+        if (ofs.is_open()) ofs << raw_json;
+    }
+
+    std::unordered_map<std::string, const Json*> prog_map;
+    for (const auto& p : j["bookProgress"].as_array()) {
+        std::string bid = p["bookId"].as_string();
+        if (!bid.empty()) prog_map[bid] = &p;
+    }
+
+    out.clear();
+    for (const auto& b : j["books"].as_array()) {
+        BookItem item;
+        item.book_id = b["bookId"].as_string();
+        item.title = b["title"].as_string();
+        item.author = b["author"].as_string();
+        item.cover_url = b["cover"].as_string();
+        item.format = b["format"].as_string("epub");
+        item.read_update_time = b["readUpdateTime"].as_int64(0);
+        if (auto it = prog_map.find(item.book_id); it != prog_map.end()) {
+            const Json& p = *(it->second);
+            item.progress_pct = p["progress"].as_int(0);
+            item.chapter_uid = p["chapterUid"].as_int(0);
+            item.chapter_idx = p["chapterIdx"].as_int(0);
+            item.chapter_offset = p["chapterOffset"].as_int(0);
+            int64_t ut = p["updateTime"].as_int64(0);
+            if (ut > item.read_update_time) item.read_update_time = ut;
+        }
+        if (!item.book_id.empty()) out.push_back(std::move(item));
+    }
+
+    std::sort(out.begin(), out.end(), [](const BookItem& a, const BookItem& b) {
+        return a.read_update_time > b.read_update_time;
+    });
+    log_info("WeReadApi", "Fetched bookshelf: " + std::to_string(out.size()) + " books" + (from_cache ? " (cached)" : ""));
+    return true;
+}
+
+bool WeReadApi::fetch_chapters(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err) {
+    Json req = Json::object();
+    Json ids = Json::array();
+    ids.push_back(book_id);
+    req["bookIds"] = std::move(ids);
+
+    std::string meta_file = chapters_meta_path(book_id);
+    std::string payload = req.dump();
+    auto r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
+    std::string raw_json;
+    bool from_cache = false;
+    bool session_expired = false;
+
+    auto is_valid_chapters_json = [&](const std::string& body, Json& parsed) -> bool {
+        if (!Json::parse(body, parsed) || !parsed.is_object()) return false;
+        if (parsed["errCode"].as_int(0) == -2012 || parsed["errcode"].as_int(0) == -2012) {
+            session_expired = true;
+            return false;
+        }
+        const auto& d = parsed["data"].as_array();
+        return !d.empty() && !d[0]["updated"].as_array().empty();
+    };
+
+    Json j;
+    bool ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
+    if (!ok_net && session_expired && try_renew_session()) {
+        session_expired = false;
+        r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
+        ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
+    }
+
+    if (ok_net) {
+        raw_json = r.body;
+    } else {
+        // Fallback to locally cached chapters.json so offline/downloaded books ALWAYS open!
+        std::ifstream ifs(meta_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            std::string cached = ss.str();
+            if (is_valid_chapters_json(cached, j)) {
+                raw_json = std::move(cached);
+                from_cache = true;
+                log_info("WeReadApi", "Loaded chapters.json from local cache for " + book_id);
+            }
+        }
+        if (!from_cache) {
+            if (err) {
+                if (session_expired) *err = "登录已过期(-2012)，请返回书架点击刷新或重新登录";
+                else *err = "chapterInfos failed: " + (r.error.empty() ? ("HTTP " + std::to_string(r.status_code)) : r.error);
+            }
+            return false;
+        }
+    }
+
+    out.clear();
+    const auto& data = j["data"].as_array();
+    if (!data.empty()) {
+        for (const auto& ch : data[0]["updated"].as_array()) {
+            ChapterInfo ci;
+            ci.chapter_uid = ch["chapterUid"].as_int(0);
+            ci.chapter_idx = ch["chapterIdx"].as_int(0);
+            ci.title = ch["title"].as_string();
+            ci.level = ch["level"].as_int(1);
+            ci.word_count = ch["wordCount"].as_int(0);
+            out.push_back(std::move(ci));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ChapterInfo& a, const ChapterInfo& b) {
+        return a.chapter_idx < b.chapter_idx;
+    });
+
+    if (!out.empty() && !from_cache) {
+        std::ofstream ofs(meta_file);
+        if (ofs.is_open()) ofs << raw_json;
+    }
+    log_info("WeReadApi", "Fetched " + std::to_string(out.size()) + " chapters for book " + book_id);
+    return !out.empty();
+}
+
+std::string WeReadApi::ensure_psvts(const std::string& book_id) {
+    {
+        std::lock_guard<std::mutex> lk(psvts_mu_);
+        auto it = psvts_cache_.find(book_id);
+        if (it != psvts_cache_.end() && !it->second.empty()) return it->second;
+    }
+
+    std::string hb = weread_hash_id(book_id);
+    auto r = http_.get("https://weread.qq.com/web/reader/" + hb);
+    if (r.ok()) {
+        const std::string key = "\"psvts\":\"";
+        size_t pos = r.body.find(key);
+        if (pos != std::string::npos) {
+            pos += key.size();
+            size_t end = r.body.find('"', pos);
+            if (end != std::string::npos) {
+                std::string psvts = r.body.substr(pos, end - pos);
+                {
+                    std::lock_guard<std::mutex> lk(psvts_mu_);
+                    psvts_cache_[book_id] = psvts;
+                }
+                log_info("WeReadApi", "Acquired reader psvts for book " + book_id);
+                return psvts;
+            }
+        }
+    }
+    return weread_hash_id(std::to_string(static_cast<int64_t>(std::time(nullptr))));
+}
+
+bool WeReadApi::fetch_chapter_content(const std::string& book_id, int chapter_uid, const std::string& format,
+                                      std::string& out_html, std::string* err) {
+    std::string cache_path = chapter_cache_path(book_id, chapter_uid);
+    {
+        std::ifstream ifs(cache_path);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            if (!ss.str().empty()) {
+                out_html = ss.str();
+                return true;
+            }
+        }
+    }
+
+    std::string hashed_b = weread_hash_id(book_id);
+    std::string hashed_c = weread_hash_id(std::to_string(chapter_uid));
+    int64_t ct = static_cast<int64_t>(std::time(nullptr));
+    std::string ps = ensure_psvts(book_id);
+    std::string pc = weread_hash_id(std::to_string(ct));
+
+    std::map<std::string, std::string> sign_params = {
+        {"b", hashed_b},
+        {"c", hashed_c},
+        {"ct", std::to_string(ct)},
+        {"pc", pc},
+        {"prevChapter", "false"},
+        {"ps", ps},
+        {"r", "0"},
+        {"sc", "1"},
+        {"st", "0"}
+    };
+    std::string sig = weread_cal_hash(weread_sorted_query(sign_params));
+
+    Json req = Json::object();
+    req["b"] = hashed_b;
+    req["c"] = hashed_c;
+    req["ct"] = ct;
+    req["pc"] = pc;
+    req["prevChapter"] = false;
+    req["ps"] = ps;
+    req["r"] = "0";
+    req["sc"] = 1;
+    req["st"] = 0;
+    req["s"] = sig;
+
+    std::vector<std::string> endpoints;
+    if (format == "txt") {
+        endpoints = {
+            "https://weread.qq.com/web/book/chapter/t_0",
+            "https://weread.qq.com/web/book/chapter/t_1"
+        };
+    } else {
+        endpoints = {
+            "https://weread.qq.com/web/book/chapter/e_0",
+            "https://weread.qq.com/web/book/chapter/e_1",
+            "https://weread.qq.com/web/book/chapter/e_3"
+        };
+    }
+
+    std::vector<std::string> parts;
+    for (const auto& ep : endpoints) {
+        auto r = http_.post_json(ep, req.dump());
+        if (!r.ok()) {
+            if (err) *err = "Chapter slice fetch failed (" + ep + "): " + r.error;
+            return false;
+        }
+        parts.push_back(std::move(r.body));
+    }
+
+    out_html = decode_weread_chapter(parts);
+    if (out_html.empty()) {
+        if (err) *err = "Failed to decode chapter content";
+        return false;
+    }
+
+    std::ofstream ofs(cache_path);
+    if (ofs.is_open()) ofs << out_html;
+    return true;
+}
+
+bool WeReadApi::fetch_image(const std::string& book_id, const std::string& image_url, std::string& out_local_path) {
+    if (image_url.empty()) return false;
+    std::string path = image_cache_path(book_id, image_url);
+    if (file_nonempty(path)) {
+        out_local_path = path;
+        return true;
+    }
+    auto r = http_.get(image_url);
+    if (!r.ok() || r.body.empty()) return false;
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs.is_open()) return false;
+    ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+    if (!ofs.good()) return false;
+    out_local_path = path;
+    return true;
+}
+
+bool WeReadApi::fetch_cover(const std::string& book_id, const std::string& cover_url,
+                            std::string& out_local_path, bool hd) {
+    if (book_id.empty() || cover_url.empty()) return false;
+    std::string dir = cfg_.cache_dir() + "/covers";
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string path = dir + "/" + book_id + (hd ? "_hd.img" : ".img");
+    if (file_nonempty(path)) {
+        out_local_path = path;
+        return true;
+    }
+
+    auto try_download = [&](const std::string& url) -> bool {
+        auto r = http_.get(url);
+        if (!r.ok() || r.body.size() < 512) return false;
+        std::ofstream ofs(path, std::ios::binary);
+        if (!ofs.is_open()) return false;
+        ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+        if (!ofs.good()) return false;
+        out_local_path = path;
+        return true;
+    };
+
+    // Detect prefix after last '/' (e.g. /s_, /t5_, /t6_, /t7_, /t8_) and upgrade resolution
+    size_t slash = cover_url.rfind('/');
+    size_t us = (slash != std::string::npos) ? cover_url.find('_', slash + 1) : std::string::npos;
+    if (slash != std::string::npos && us != std::string::npos && us - slash <= 4) {
+        std::string head = cover_url.substr(0, slash + 1);
+        std::string tail = cover_url.substr(us + 1);
+        if (hd) {
+            for (const char* pfx : {"t9_", "t8_", "t7_", "t6_"}) {
+                if (try_download(head + pfx + tail)) return true;
+            }
+        } else {
+            if (try_download(head + "t6_" + tail)) return true;
+        }
+    }
+
+    return try_download(cover_url);
+}
+
+std::string WeReadApi::cached_cover_path(const std::string& book_id, bool hd) const {
+    if (book_id.empty()) return "";
+    std::string dir = cfg_.cache_dir() + "/covers";
+    if (hd) {
+        std::string hd_path = dir + "/" + book_id + "_hd.img";
+        if (file_nonempty(hd_path)) return hd_path;
+    }
+    std::string std_path = dir + "/" + book_id + ".img";
+    if (file_nonempty(std_path)) return std_path;
+    return "";
+}
+
+bool WeReadApi::is_book_offline(const std::string& book_id) const {
+    if (book_id.empty()) return false;
+    std::string marker = cfg_.cache_dir() + "/" + book_id + "/.offline";
+    struct stat st{};
+    if (::stat(marker.c_str(), &st) == 0) return true;
+
+    // Fallback for books downloaded before .offline marker existed
+    std::ifstream ifs(chapters_meta_path(book_id));
+    if (!ifs.is_open()) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    Json j;
+    if (!Json::parse(ss.str(), j) || !j.is_object()) return false;
+    const auto& data = j["data"].as_array();
+    if (data.empty()) return false;
+    const auto& updated = data[0]["updated"].as_array();
+    if (updated.empty()) return false;
+    int total = 0, cached = 0;
+    for (const auto& item : updated) {
+        int uid = item["chapterUid"].as_int(0);
+        if (uid <= 0) continue;
+        ++total;
+        if (is_chapter_cached(book_id, uid)) ++cached;
+    }
+    return total > 0 && cached >= total;
+}
+
+int WeReadApi::download_full_book(const BookItem& book, const std::vector<ChapterInfo>& chapters,
+                                  const DownloadProgressCb& cb) {
+    int total = static_cast<int>(chapters.size());
+    int done = 0;
+    for (int i = 0; i < total; ++i) {
+        const auto& ch = chapters[static_cast<size_t>(i)];
+        bool was_cached = is_chapter_cached(book.book_id, ch.chapter_uid);
+        std::string html;
+        if (fetch_chapter_content(book.book_id, ch.chapter_uid, book.format, html)) {
+            ++done;
+            // Also cache all illustrations in this chapter for complete offline reading
+            auto blocks = Paginator::html_to_blocks(html, book.book_id);
+            for (const auto& blk : blocks) {
+                if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
+                    std::string img_path;
+                    fetch_image(book.book_id, blk.image_url, img_path);
+                }
+            }
+        }
+        if (cb && !cb(i + 1, total, ch.title)) {
+            log_info("WeReadApi", "Full-book download cancelled at chapter " + std::to_string(i + 1));
+            break;
+        }
+        if (!was_cached) {
+            ::usleep(80000); // 80ms polite pacing
+        }
+    }
+    if (total > 0 && done >= total) {
+        std::string marker = cfg_.cache_dir() + "/" + book.book_id + "/.offline";
+        std::ofstream ofs(marker);
+        if (ofs.is_open()) ofs << done << "\n";
+    }
+    return done;
+}
+
+bool WeReadApi::fetch_book_progress(const std::string& book_id, BookProgress& out, std::string* err) {
+    auto r = http_.get("https://weread.qq.com/web/book/getProgress?bookId=" + book_id);
+    if (!r.ok()) {
+        if (err) *err = "getProgress failed: " + r.error;
+        return false;
+    }
+    Json j;
+    if (!Json::parse(r.body, j) || !j.is_object()) {
+        if (err) *err = "Invalid getProgress JSON";
+        return false;
+    }
+    const Json& b = j["book"];
+    if (!b.is_object()) return false;
+    out.book_id = book_id;
+    out.chapter_uid = b["chapterUid"].as_int(0);
+    out.chapter_idx = b["chapterIdx"].as_int(0);
+    out.chapter_offset = b["chapterOffset"].as_int(0);
+    out.progress_pct = b["progress"].as_int(0);
+    out.reading_time_sec = b["readingTime"].as_int64(0);
+    out.update_time = b["updateTime"].as_int64(0);
+    out.summary = b["summary"].as_string();
+    return true;
+}
+
+namespace {
+
+uint16_t rd_le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t rd_le32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+bool has_font_ext(const std::string& name) {
+    size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == "ttf" || ext == "otf" || ext == "ttc";
+}
+
+// Stream-extract the first .ttf/.otf/.ttc file from a standard ZIP archive using zlib (low RAM).
+bool extract_font_from_zip(const std::string& zip_path, const std::string& out_path, std::string* err) {
+    FILE* fp = std::fopen(zip_path.c_str(), "rb");
+    if (!fp) { if (err) *err = "Cannot open zip"; return false; }
+
+    std::fseek(fp, 0, SEEK_END);
+    long file_size = std::ftell(fp);
+    if (file_size < 22) { std::fclose(fp); if (err) *err = "Invalid zip"; return false; }
+
+    // Locate End of Central Directory (EOCD: 0x06054b50) within last 64KB
+    long search_len = std::min<long>(file_size, 65557);
+    std::vector<uint8_t> tail(static_cast<size_t>(search_len));
+    std::fseek(fp, file_size - search_len, SEEK_SET);
+    std::fread(tail.data(), 1, tail.size(), fp);
+
+    long eocd_pos = -1;
+    for (long i = search_len - 22; i >= 0; --i) {
+        if (rd_le32(tail.data() + i) == 0x06054b50u) {
+            eocd_pos = i;
+            break;
+        }
+    }
+    if (eocd_pos < 0) { std::fclose(fp); if (err) *err = "EOCD not found"; return false; }
+
+    uint16_t num_entries = rd_le16(tail.data() + eocd_pos + 10);
+    uint32_t cd_size = rd_le32(tail.data() + eocd_pos + 12);
+    uint32_t cd_offset = rd_le32(tail.data() + eocd_pos + 16);
+
+    std::vector<uint8_t> cd(cd_size);
+    std::fseek(fp, static_cast<long>(cd_offset), SEEK_SET);
+    if (std::fread(cd.data(), 1, cd.size(), fp) != cd.size()) {
+        std::fclose(fp);
+        if (err) *err = "Read central dir failed";
+        return false;
+    }
+
+    uint16_t method = 0;
+    uint32_t comp_size = 0;
+    uint32_t local_off = 0;
+    bool found = false;
+
+    size_t pos = 0;
+    for (uint16_t i = 0; i < num_entries && pos + 46 <= cd.size(); ++i) {
+        if (rd_le32(cd.data() + pos) != 0x02014b50u) break;
+        uint16_t m = rd_le16(cd.data() + pos + 10);
+        uint32_t cs = rd_le32(cd.data() + pos + 20);
+        uint16_t name_len = rd_le16(cd.data() + pos + 28);
+        uint16_t extra_len = rd_le16(cd.data() + pos + 30);
+        uint16_t comment_len = rd_le16(cd.data() + pos + 32);
+        uint32_t loff = rd_le32(cd.data() + pos + 42);
+        if (pos + 46 + name_len <= cd.size()) {
+            std::string fname(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
+            if (has_font_ext(fname) && fname.find("__MACOSX") == std::string::npos) {
+                method = m;
+                comp_size = cs;
+                local_off = loff;
+                found = true;
+                break;
+            }
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+
+    if (!found) {
+        std::fclose(fp);
+        if (err) *err = "No TTF/OTF inside zip";
+        return false;
+    }
+
+    // Read local file header to find exact data start
+    uint8_t lhdr[30];
+    std::fseek(fp, static_cast<long>(local_off), SEEK_SET);
+    if (std::fread(lhdr, 1, 30, fp) != 30 || rd_le32(lhdr) != 0x04034b50u) {
+        std::fclose(fp);
+        if (err) *err = "Invalid local header";
+        return false;
+    }
+    uint16_t lname_len = rd_le16(lhdr + 26);
+    uint16_t lextra_len = rd_le16(lhdr + 28);
+    std::fseek(fp, static_cast<long>(local_off + 30 + lname_len + lextra_len), SEEK_SET);
+
+    FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) { std::fclose(fp); if (err) *err = "Cannot create font file"; return false; }
+
+    bool ok = false;
+    uint8_t in_buf[32768];
+    uint8_t out_buf[32768];
+
+    if (method == 0) {
+        // Stored (uncompressed)
+        uint32_t rem = comp_size;
+        ok = true;
+        while (rem > 0) {
+            size_t chunk = std::min<size_t>(rem, sizeof(in_buf));
+            if (std::fread(in_buf, 1, chunk, fp) != chunk || std::fwrite(in_buf, 1, chunk, out) != chunk) {
+                ok = false;
+                break;
+            }
+            rem -= static_cast<uint32_t>(chunk);
+        }
+    } else if (method == 8) {
+        // Deflate via raw zlib stream (-MAX_WBITS)
+        z_stream zs{};
+        if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+            uint32_t rem = comp_size;
+            int ret = Z_OK;
+            while (rem > 0 && ret != Z_STREAM_END) {
+                size_t chunk = std::min<size_t>(rem, sizeof(in_buf));
+                size_t got = std::fread(in_buf, 1, chunk, fp);
+                if (got == 0) break;
+                rem -= static_cast<uint32_t>(got);
+                zs.next_in = in_buf;
+                zs.avail_in = static_cast<uInt>(got);
+                do {
+                    zs.next_out = out_buf;
+                    zs.avail_out = sizeof(out_buf);
+                    ret = inflate(&zs, Z_NO_FLUSH);
+                    if (ret != Z_OK && ret != Z_STREAM_END) break;
+                    size_t have = sizeof(out_buf) - zs.avail_out;
+                    if (have > 0 && std::fwrite(out_buf, 1, have, out) != have) {
+                        ret = Z_ERRNO;
+                        break;
+                    }
+                } while (zs.avail_out == 0);
+            }
+            ok = (ret == Z_STREAM_END);
+            inflateEnd(&zs);
+        }
+    }
+
+    std::fclose(out);
+    std::fclose(fp);
+    if (!ok) {
+        std::remove(out_path.c_str());
+        if (err) *err = "Zip decompress failed";
+    }
+    return ok;
+}
+
+} // namespace
+
+std::vector<FontItem> WeReadApi::list_fonts() {
+    std::vector<FontItem> result;
+    std::string font_dir = cfg_.data_dir + "/fonts";
+    mkdir(font_dir.c_str(), 0755);
+
+    // 1. Scan user's existing Kindle /mnt/us/fonts/ directory first
+    auto scan_dir = [&](const std::string& dir_path) {
+        DIR* dir = ::opendir(dir_path.c_str());
+        if (!dir) return;
+        while (struct dirent* ent = ::readdir(dir)) {
+            std::string name(ent->d_name);
+            if (name.empty() || name[0] == '.') continue;
+            if (!has_font_ext(name)) continue;
+            FontItem fi;
+            fi.id = "local_" + name;
+            fi.name = name.substr(0, name.rfind('.'));
+            fi.suffix = name.substr(name.rfind('.') + 1);
+            fi.local_path = dir_path + "/" + name;
+            fi.is_official = false;
+            result.push_back(std::move(fi));
+        }
+        ::closedir(dir);
+    };
+    scan_dir("/mnt/us/fonts");
+
+    // 2. Fetch or load cached WeRead official font catalog (28 TTF/OTF fonts)
+    std::string catalog_file = cfg_.data_dir + "/official_fonts.json";
+    std::string raw_json;
+    auto r = http_.get("https://weread.qq.com/feconfig/font/list?type=android");
+    if (r.ok() && r.body.find("\"items\"") != std::string::npos) {
+        raw_json = r.body;
+        std::ofstream ofs(catalog_file);
+        if (ofs.is_open()) ofs << raw_json;
+    } else {
+        std::ifstream ifs(catalog_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            raw_json = ss.str();
+        }
+    }
+
+    Json j;
+    if (!raw_json.empty() && Json::parse(raw_json, j) && j["items"].is_array()) {
+        for (const auto& item : j["items"].as_array()) {
+            FontItem fi;
+            fi.id = item["font"].as_string();
+            fi.name = item["fontName"].as_string();
+            fi.suffix = item["suffix"].as_string("ttf");
+            fi.url = item["url"].as_string();
+            fi.zip_size = item["zipSize"].as_int64(0);
+            fi.is_official = true;
+            if (fi.id.empty() || fi.url.empty()) continue;
+
+            std::string expected_path = font_dir + "/" + fi.id + "." + fi.suffix;
+            if (file_nonempty(expected_path)) {
+                fi.local_path = expected_path;
+            }
+            result.push_back(std::move(fi));
+        }
+    }
+    return result;
+}
+
+bool WeReadApi::download_official_font(FontItem& font,
+                                       const HttpClient::ProgressCb& progress_cb,
+                                       std::string* err) {
+    if (font.url.empty()) return false;
+    std::string font_dir = cfg_.data_dir + "/fonts";
+    mkdir(font_dir.c_str(), 0755);
+
+    std::string zip_path = font_dir + "/" + font.id + ".zip.tmp";
+    std::string out_path = font_dir + "/" + font.id + "." + (font.suffix.empty() ? "ttf" : font.suffix);
+
+    if (!http_.download_file(font.url, zip_path, progress_cb, err)) {
+        return false;
+    }
+
+    bool ok = extract_font_from_zip(zip_path, out_path, err);
+    std::remove(zip_path.c_str());
+    if (ok) {
+        font.local_path = out_path;
+        log_info("WeReadApi", "Downloaded and extracted official font: " + font.name + " -> " + out_path);
+    }
+    return ok;
+}
+
+bool WeReadApi::search_books(const std::string& keyword, std::vector<SearchBookResult>& out, std::string* err) {
+    out.clear();
+    if (keyword.empty()) return true;
+
+    std::string url = "https://weread.qq.com/web/search/global?keyword=" +
+                      weread_percent_encode(keyword) + "&maxIdx=0&fragmentSize=120&count=18";
+    auto r = http_.get(url);
+    if (!r.ok()) {
+        if (err) *err = "搜索请求失败: " + (r.error.empty() ? std::to_string(r.status_code) : r.error);
+        return false;
+    }
+
+    Json j;
+    if (!Json::parse(r.body, j) || !j.is_object()) {
+        if (err) *err = "搜索响应解析失败";
+        return false;
+    }
+    // If session expired (-2012), retry via a fresh unauthenticated client since global search is public
+    if (j["errCode"].as_int(0) == -2012 || j["errcode"].as_int(0) == -2012) {
+        HttpClient anon;
+        r = anon.get(url);
+        if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+            if (err) *err = "搜索失败 (-2012)";
+            return false;
+        }
+    }
+
+    for (const auto& entry : j["books"].as_array()) {
+        const Json& bi = entry["bookInfo"];
+        if (!bi.is_object()) continue;
+        SearchBookResult sr;
+        sr.book.book_id = bi["bookId"].as_string();
+        sr.book.title = bi["title"].as_string();
+        sr.book.author = bi["author"].as_string();
+        sr.book.cover_url = bi["cover"].as_string();
+        sr.book.format = bi["format"].as_string("epub");
+        sr.intro = bi["intro"].as_string();
+        sr.on_shelf = (entry["readingStatus"].as_int(0) > 0);
+        if (!sr.book.book_id.empty()) out.push_back(std::move(sr));
+    }
+    log_info("WeReadApi", "Search '" + keyword + "' returned " + std::to_string(out.size()) + " books");
+    return true;
+}
+
+bool WeReadApi::add_to_shelf(const std::string& book_id, std::string* err) {
+    Json req = Json::object();
+    Json ids = Json::array();
+    ids.push_back(book_id);
+    req["bookIds"] = std::move(ids);
+    std::string payload = req.dump();
+
+    // Primary WeRead Web endpoint is /mp/shelf/addToShelf (fallback to /web/shelf/addToShelf)
+    const char* endpoints[2] = {
+        "https://weread.qq.com/mp/shelf/addToShelf",
+        "https://weread.qq.com/web/shelf/addToShelf"
+    };
+    std::string last_err = "加入书架失败";
+    for (const char* url : endpoints) {
+        auto r = http_.post_json(url, payload);
+        if (!r.ok()) {
+            last_err = "加入书架失败: " + (r.error.empty() ? ("HTTP " + std::to_string(r.status_code)) : r.error);
+            continue;
+        }
+        Json j;
+        if (Json::parse(r.body, j) && j.is_object()) {
+            int code = j["errCode"].as_int(j["errcode"].as_int(0));
+            if (code == -2012 && try_renew_session()) {
+                r = http_.post_json(url, payload);
+                if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+                    code = j["errCode"].as_int(j["errcode"].as_int(0));
+                }
+            }
+            if (code == 0) {
+                log_info("WeReadApi", "Added book " + book_id + " to bookshelf via " + std::string(url));
+                return true;
+            }
+            std::string msg = j["errMsg"].as_string(j["errmsg"].as_string(""));
+            last_err = "加入书架失败 (" + std::to_string(code) + (msg.empty() ? ")" : (": " + msg + ")"));
+        } else {
+            // Empty/plain 200 OK
+            log_info("WeReadApi", "Added book " + book_id + " to bookshelf via " + std::string(url));
+            return true;
+        }
+    }
+    if (err) *err = last_err;
+    return false;
+}
+
+} // namespace wr

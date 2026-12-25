@@ -1,0 +1,115 @@
+#pragma once
+#include "core/config.hpp"
+#include "weread/http_client.hpp"
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace wr {
+
+struct BookItem {
+    std::string book_id;
+    std::string title;
+    std::string author;
+    std::string cover_url;
+    std::string format;      // "epub" or "txt"
+    int progress_pct = 0;    // 0..100
+    int chapter_uid = 0;
+    int chapter_idx = 0;
+    int chapter_offset = 0;
+    int64_t read_update_time = 0;
+};
+
+struct ChapterInfo {
+    int chapter_uid = 0;
+    int chapter_idx = 0;
+    std::string title;
+    int level = 1;
+    int word_count = 0;
+};
+
+struct BookProgress {
+    std::string book_id;
+    int chapter_uid = 0;
+    int chapter_idx = 0;
+    int chapter_offset = 0;
+    int progress_pct = 0;
+    int64_t reading_time_sec = 0;
+    int64_t update_time = 0;
+    std::string summary;
+};
+
+struct FontItem {
+    std::string id;          // e.g. "cejk", "syst", or local filename
+    std::string name;        // Display name e.g. "仓耳今楷 04"
+    std::string suffix;      // "ttf" or "otf"
+    std::string url;         // Official WeRead zip CDN URL (empty for local-only fonts)
+    int64_t zip_size = 0;
+    std::string local_path;  // Non-empty if already downloaded or found in /mnt/us/fonts
+    bool is_official = false;
+};
+
+struct SearchBookResult {
+    BookItem book;
+    std::string intro;
+    bool on_shelf = false;
+};
+
+class WeReadApi {
+public:
+    WeReadApi(HttpClient& http, const AppConfig& cfg);
+
+    bool fetch_bookshelf(std::vector<BookItem>& out, std::string* err = nullptr);
+    bool fetch_chapters(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err = nullptr);
+    bool fetch_chapter_content(const std::string& book_id, int chapter_uid, const std::string& format,
+                               std::string& out_html, std::string* err = nullptr);
+    bool fetch_book_progress(const std::string& book_id, BookProgress& out, std::string* err = nullptr);
+
+    // Download & cache an illustration image locally; returns local file path on success.
+    bool fetch_image(const std::string& book_id, const std::string& image_url, std::string& out_local_path);
+    // Download & cache a book cover locally (hd=true fetches highest-res t9_/t8_/t7_ variant for lock screen).
+    bool fetch_cover(const std::string& book_id, const std::string& cover_url, std::string& out_local_path,
+                     bool hd = false);
+    // Fast non-blocking check for locally cached cover (returns empty string if not on disk).
+    std::string cached_cover_path(const std::string& book_id, bool hd = false) const;
+
+    bool is_chapter_cached(const std::string& book_id, int chapter_uid) const;
+    int count_cached_chapters(const std::string& book_id, const std::vector<ChapterInfo>& chapters) const;
+    // Fast check whether a book has been fully downloaded for offline reading.
+    bool is_book_offline(const std::string& book_id) const;
+
+    // Download all chapters & illustrations for offline reading.
+    // Callback returns false to cancel. Returns number of chapters now cached.
+    using DownloadProgressCb = std::function<bool(int done, int total, const std::string& cur_title)>;
+    int download_full_book(const BookItem& book, const std::vector<ChapterInfo>& chapters,
+                           const DownloadProgressCb& cb = nullptr);
+
+    // List all available fonts (local /mnt/us/fonts + downloaded + 28 official WeRead fonts)
+    std::vector<FontItem> list_fonts();
+
+    // Download and unzip an official WeRead font zip into <data_dir>/fonts/
+    bool download_official_font(FontItem& font,
+                                const HttpClient::ProgressCb& progress_cb = nullptr,
+                                std::string* err = nullptr);
+
+    // Search WeRead bookstore and add books to user's bookshelf
+    bool search_books(const std::string& keyword, std::vector<SearchBookResult>& out, std::string* err = nullptr);
+    bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
+
+private:
+    std::string chapter_cache_path(const std::string& book_id, int chapter_uid) const;
+    std::string chapters_meta_path(const std::string& book_id) const;
+    std::string image_cache_path(const std::string& book_id, const std::string& url) const;
+    std::string ensure_psvts(const std::string& book_id);
+    bool try_renew_session();
+
+    HttpClient& http_;
+    const AppConfig& cfg_;
+    std::mutex psvts_mu_;
+    std::map<std::string, std::string> psvts_cache_;
+};
+
+} // namespace wr
