@@ -1,10 +1,11 @@
 #include "weread/auth.hpp"
 #include "core/json.hpp"
 #include "core/log.hpp"
+#include <cstdio>
 
 namespace wr {
 
-AuthService::AuthService(HttpClient& http, const AppConfig& cfg)
+AuthService::AuthService(HttpClient& http, AppConfig& cfg)
     : http_(http), cfg_(cfg) {}
 
 bool AuthService::restore_session() {
@@ -34,6 +35,18 @@ bool AuthService::renew_session() {
         return true;
     }
     return false;
+}
+
+void AuthService::logout() {
+    http_.clear_cookies();
+    std::remove(cfg_.cookies_file().c_str());
+    std::remove((cfg_.data_dir + "/profile_cache.json").c_str());
+    std::remove((cfg_.data_dir + "/bookshelf_cache.json").c_str());
+    if (!cfg_.cookie_override.empty()) {
+        cfg_.cookie_override.clear();
+        cfg_.save();
+    }
+    log_info("Auth", "Logged out and cleared saved session cookies");
 }
 
 bool AuthService::start_qr_login(QrLoginSession& out, std::string* err) {

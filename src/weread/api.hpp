@@ -58,6 +58,14 @@ struct SearchBookResult {
     bool on_shelf = false;
 };
 
+struct UserProfile {
+    std::string user_vid;
+    std::string name;
+    std::string avatar_url;
+    std::string location;
+    std::string medal_title;
+};
+
 class WeReadApi {
 public:
     WeReadApi(HttpClient& http, const AppConfig& cfg);
@@ -98,6 +106,10 @@ public:
     // Search WeRead bookstore and add books to user's bookshelf
     bool search_books(const std::string& keyword, std::vector<SearchBookResult>& out, std::string* err = nullptr);
     bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
+
+    // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally
+    bool fetch_user_profile(UserProfile& out, std::string* err = nullptr);
+    bool fetch_avatar(const std::string& user_vid, const std::string& avatar_url, std::string& out_local_path);
 
 private:
     std::string chapter_cache_path(const std::string& book_id, int chapter_uid) const;

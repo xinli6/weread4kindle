@@ -35,6 +35,7 @@ CORE_SRCS := \
 	src/ui/pinyin_engine.cpp \
 	src/ui/search_view.cpp \
 	src/ui/shelf_view.cpp \
+	src/ui/profile_view.cpp \
 	src/ui/reader_view.cpp \
 	src/hal/sim_display.cpp \
 	src/hal/sim_input.cpp

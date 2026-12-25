@@ -1,0 +1,216 @@
+#include "ui/profile_view.hpp"
+#include <algorithm>
+#include <ctime>
+
+namespace wr {
+
+ProfileView::ProfileView(WeReadApi& api, SyncService& sync, FontEngine& font)
+    : api_(api), sync_(sync), font_(font) {}
+
+void ProfileView::enter(const std::vector<BookItem>& shelf_books) {
+    confirm_logout_ = false;
+    dirty_ = true;
+
+    // Refresh reading statistics from bookshelf
+    total_books_ = static_cast<int>(shelf_books.size());
+    finished_books_ = 0;
+    reading_books_ = 0;
+    offline_books_ = 0;
+    for (const auto& b : shelf_books) {
+        if (b.progress_pct >= 100) ++finished_books_;
+        else if (b.progress_pct > 0) ++reading_books_;
+        if (api_.is_book_offline(b.book_id)) ++offline_books_;
+    }
+
+    // Fetch user profile (nickname, avatar, location, medal)
+    api_.fetch_user_profile(profile_);
+
+    if (!profile_.avatar_url.empty() && (!has_avatar_ || cached_avatar_vid_ != profile_.user_vid)) {
+        std::string avatar_path;
+        if (api_.fetch_avatar(profile_.user_vid, profile_.avatar_url, avatar_path) &&
+            load_eink_image(avatar_path, 180, 180, avatar_img_, ImageFitMode::Cover)) {
+            has_avatar_ = true;
+            cached_avatar_vid_ = profile_.user_vid;
+        }
+    }
+}
+
+ProfileAction ProfileView::handle_event(const InputEvent& ev) {
+    if (ev.type == EventType::Quit) return ProfileAction::Quit;
+
+    if (ev.type == EventType::SwipeRight || ev.type == EventType::PrevPage) {
+        if (confirm_logout_) {
+            confirm_logout_ = false;
+            dirty_ = true;
+            return ProfileAction::None;
+        }
+        return ProfileAction::BackToShelf;
+    }
+
+    if (ev.type == EventType::Tap) {
+        // Top bar: [< 书架] on left
+        if (ev.y < 114) {
+            if (ev.x < 260) return ProfileAction::BackToShelf;
+            return ProfileAction::None;
+        }
+
+        if (confirm_logout_) {
+            // Inline confirmation buttons (y: 1180..1280): [取消] left, [确认退出] right
+            if (ev.y >= 1160 && ev.y <= 1300) {
+                if (ev.x < 536) {
+                    confirm_logout_ = false;
+                    dirty_ = true;
+                    return ProfileAction::None;
+                } else {
+                    has_avatar_ = false;
+                    cached_avatar_vid_.clear();
+                    confirm_logout_ = false;
+                    return ProfileAction::Logout;
+                }
+            }
+            // Tap outside cancels confirmation
+            confirm_logout_ = false;
+            dirty_ = true;
+            return ProfileAction::None;
+        }
+
+        // [退出登录 / 切换账号] button (y: 1150..1260)
+        if (ev.y >= 1140 && ev.y <= 1280 && ev.x >= 120 && ev.x <= 952) {
+            confirm_logout_ = true;
+            dirty_ = true;
+            return ProfileAction::None;
+        }
+    }
+    return ProfileAction::None;
+}
+
+void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
+    if (!dirty_ && !full_refresh) return;
+    dirty_ = false;
+
+    const int W = canvas.width();
+    const int H = canvas.height();
+    canvas.clear(255);
+
+    // Top bar
+    font_.draw_text(canvas, 44, 74, "‹ 书架", 36, 0);
+    int tw = font_.measure_width("我的", 40, true);
+    font_.draw_text(canvas, (W - tw) / 2, 76, "我的", 40, 0, true);
+
+    std::time_t now = std::time(nullptr);
+    std::tm tmb{};
+    localtime_r(&now, &tmb);
+    char tbuf[16];
+    std::strftime(tbuf, sizeof(tbuf), "%H:%M", &tmb);
+    std::string sys_info(tbuf);
+    int bat = display.get_battery_percent();
+    if (bat >= 0) sys_info += " " + std::to_string(bat) + "%";
+    int sw = font_.measure_width(sys_info, 26);
+    font_.draw_text(canvas, W - 48 - sw, 74, sys_info, 26, 40);
+
+    canvas.fill_rect(0, 112, W, 3, 0);
+
+    // ---- Account Card (y: 156..384) ----
+    const int ax = 64, ay = 166, asize = 180;
+    canvas.fill_rect(ax + 5, ay + 5, asize, asize, 210);
+    canvas.fill_rect(ax, ay, asize, asize, 240);
+    if (has_avatar_) {
+        canvas.blit_gray(ax, ay, avatar_img_.width, avatar_img_.height, avatar_img_.pixels.data());
+    } else {
+        std::string init = !profile_.name.empty() ? profile_.name.substr(0, 1) : "我";
+        int iw = font_.measure_width(init, 68, true);
+        font_.draw_text(canvas, ax + (asize - iw) / 2, ay + 114, init, 68, 0, true);
+    }
+    canvas.stroke_rect(ax, ay, asize, asize, 3, 0);
+
+    int tx = ax + asize + 44;
+    std::string display_name = !profile_.name.empty() ? profile_.name : "微信读书用户";
+    font_.draw_text_clipped(canvas, tx, ay + 68, W - tx - 56, display_name, 46, 0, true);
+
+    std::string id_line = "账号 ID: " + (!profile_.user_vid.empty() ? profile_.user_vid : "未获取");
+    font_.draw_text_clipped(canvas, tx, ay + 122, W - tx - 56, id_line, 28, 45);
+
+    std::string meta_line;
+    if (!profile_.location.empty()) meta_line += profile_.location;
+    if (!profile_.medal_title.empty()) {
+        if (!meta_line.empty()) meta_line += "  ·  ";
+        meta_line += profile_.medal_title;
+    }
+    if (!meta_line.empty()) {
+        font_.draw_text_clipped(canvas, tx, ay + 164, W - tx - 56, meta_line, 26, 70);
+    }
+
+    canvas.draw_hline(56, 396, W - 112, 160);
+
+    // ---- Reading Stats Section (y: 446..980) ----
+    font_.draw_text(canvas, 64, 462, "阅读统计", 36, 0, true);
+
+    const int card_gap = 36;
+    const int card_w = (W - 128 - card_gap) / 2;
+    const int card_h = 176;
+    struct StatItem { std::string val; std::string label; };
+    StatItem stats[4] = {
+        {std::to_string(total_books_) + " 本",    "书架藏书"},
+        {std::to_string(finished_books_) + " 本", "已读完"},
+        {std::to_string(reading_books_) + " 本",  "正在阅读"},
+        {std::to_string(offline_books_) + " 本",  "已离线下载"}
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        int r = i / 2;
+        int c = i % 2;
+        int cx = 64 + c * (card_w + card_gap);
+        int cy = 498 + r * (card_h + 28);
+        canvas.stroke_rect(cx, cy, card_w, card_h, 2, 0);
+
+        int vw = font_.measure_width(stats[i].val, 46, true);
+        font_.draw_text(canvas, cx + (card_w - vw) / 2, cy + 86, stats[i].val, 46, 0, true);
+
+        int lw = font_.measure_width(stats[i].label, 28);
+        font_.draw_text(canvas, cx + (card_w - lw) / 2, cy + 140, stats[i].label, 28, 50);
+    }
+
+    // Current session reading time summary bar
+    int sess_min = sync_.total_session_seconds() / 60;
+    std::string sess_txt = "本次阅读时长：" + std::to_string(sess_min) + " 分钟";
+    canvas.stroke_rect(64, 910, W - 128, 92, 2, 120);
+    font_.draw_text(canvas, 96, 968, sess_txt, 30, 0);
+
+    std::string hint = "更多阅读数据统计持续完善中";
+    int hw = font_.measure_width(hint, 24);
+    font_.draw_text(canvas, (W - hw) / 2, 1054, hint, 24, 90);
+
+    // ---- Account Action / Logout Section (y: 1150..1280) ----
+    if (!confirm_logout_) {
+        int bx = 140, by = 1156, bw = W - 280, bh = 96;
+        canvas.stroke_rect(bx, by, bw, bh, 3, 0);
+        std::string lbl = "退出登录 / 切换账号";
+        int lw = font_.measure_width(lbl, 34, true);
+        font_.draw_text(canvas, bx + (bw - lw) / 2, by + 62, lbl, 34, 0, true);
+    } else {
+        std::string q = "确认退出当前账号并重新扫码登录？";
+        int qw = font_.measure_width(q, 30);
+        font_.draw_text(canvas, (W - qw) / 2, 1146, q, 30, 0);
+
+        // [取消]
+        int c_x = 120, c_y = 1180, c_w = 380, c_h = 92;
+        canvas.stroke_rect(c_x, c_y, c_w, c_h, 2, 0);
+        int cw = font_.measure_width("取消", 34);
+        font_.draw_text(canvas, c_x + (c_w - cw) / 2, c_y + 58, "取消", 34, 0);
+
+        // [确认退出]
+        int ok_x = W - 120 - 380, ok_y = 1180, ok_w = 380, ok_h = 92;
+        canvas.fill_rect(ok_x, ok_y, ok_w, ok_h, 0);
+        int okw = font_.measure_width("确认退出", 34, true);
+        font_.draw_text(canvas, ok_x + (ok_w - okw) / 2, ok_y + 58, "确认退出", 34, 255, true);
+    }
+
+    // Subtle footer version
+    std::string ver = "微信读书 for Kindle · v1.1.0";
+    int vw = font_.measure_width(ver, 22);
+    font_.draw_text(canvas, (W - vw) / 2, H - 42, ver, 22, 100);
+
+    display.present(canvas.data(), full_refresh ? RefreshMode::FullFlash : RefreshMode::QualityPartial);
+}
+
+} // namespace wr

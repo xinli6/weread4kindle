@@ -49,6 +49,14 @@ void ShelfView::resume() {
     dirty_ = true;
 }
 
+void ShelfView::clear_state() {
+    books_.clear();
+    cover_cache_.clear();
+    page_ = 0;
+    status_msg_.clear();
+    dirty_ = true;
+}
+
 void ShelfView::reload() {
     status_msg_.clear();
     std::string err;
@@ -81,14 +89,16 @@ ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_boo
         return ShelfAction::None;
     }
     if (ev.type == EventType::Tap) {
-        // Top bar buttons (y < 110): [搜索] [刷新] [退出]
+        // Top bar buttons (y < 110): [搜索] [我的] [刷新] [退出]
         if (ev.y < 110) {
-            if (ev.x >= 596 && ev.x < 740) {
+            if (ev.x >= 548 && ev.x < 678) {
                 return ShelfAction::OpenSearch;
-            } else if (ev.x >= 740 && ev.x < 886) {
+            } else if (ev.x >= 678 && ev.x < 806) {
+                return ShelfAction::OpenProfile;
+            } else if (ev.x >= 806 && ev.x < 934) {
                 reload();
                 if (status_msg_.find("-2012") != std::string::npos) return ShelfAction::NeedLogin;
-            } else if (ev.x >= 886) {
+            } else if (ev.x >= 934) {
                 return ShelfAction::Quit;
             }
             return ShelfAction::None;
@@ -122,9 +132,9 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
     canvas.clear(255);
 
     // Top bar: bold pure-black E-Ink header
-    font_.draw_text(canvas, 52, 74, "微信读书", 44, 0);
-    std::string sub = "书架 · " + std::to_string(books_.size()) + "本";
-    font_.draw_text(canvas, 246, 72, sub, 26, 40);
+    font_.draw_text(canvas, 44, 74, "微信读书", 42, 0, true);
+    std::string sub = "书架·" + std::to_string(books_.size()) + "本";
+    font_.draw_text(canvas, 224, 72, sub, 24, 40);
 
     std::time_t now = std::time(nullptr);
     std::tm tmb{};
@@ -134,19 +144,17 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
     std::string sys_info = std::string(tbuf);
     int bat = display.get_battery_percent();
     if (bat >= 0) sys_info += " " + std::to_string(bat) + "%";
-    font_.draw_text(canvas, 430, 72, sys_info, 24, 40);
+    font_.draw_text(canvas, 392, 72, sys_info, 22, 40);
 
-    canvas.stroke_rect(604, 28, 126, 60, 2, 0);
-    int sw = font_.measure_width("搜索", 28);
-    font_.draw_text(canvas, 604 + (126 - sw) / 2, 68, "搜索", 28, 0);
-
-    canvas.stroke_rect(746, 28, 126, 60, 2, 0);
-    int rw = font_.measure_width("刷新", 28);
-    font_.draw_text(canvas, 746 + (126 - rw) / 2, 68, "刷新", 28, 0);
-
-    canvas.stroke_rect(888, 28, 128, 60, 2, 0);
-    int qw = font_.measure_width("退出", 28);
-    font_.draw_text(canvas, 888 + (128 - qw) / 2, 68, "退出", 28, 0);
+    auto draw_top_btn = [&](int x, int w, const char* lbl) {
+        canvas.stroke_rect(x, 28, w, 60, 2, 0);
+        int lw = font_.measure_width(lbl, 28);
+        font_.draw_text(canvas, x + (w - lw) / 2, 68, lbl, 28, 0);
+    };
+    draw_top_btn(556, 116, "搜索");
+    draw_top_btn(684, 116, "我的");
+    draw_top_btn(812, 116, "刷新");
+    draw_top_btn(940, 104, "退出");
 
     canvas.fill_rect(0, 108, W, 3, 0);
 

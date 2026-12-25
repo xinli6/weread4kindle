@@ -20,18 +20,19 @@ struct QrLoginSession {
 
 class AuthService {
 public:
-    AuthService(HttpClient& http, const AppConfig& cfg);
+    AuthService(HttpClient& http, AppConfig& cfg);
 
     bool restore_session();
     bool is_logged_in() const;
     bool renew_session();
+    void logout();
 
     bool start_qr_login(QrLoginSession& out, std::string* err = nullptr);
     LoginPollState poll_qr_login(const QrLoginSession& session, std::string* status_msg = nullptr);
 
 private:
     HttpClient& http_;
-    const AppConfig& cfg_;
+    AppConfig& cfg_;
 };
 
 } // namespace wr

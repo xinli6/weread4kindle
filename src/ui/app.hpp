@@ -6,6 +6,7 @@
 #include "render/font_engine.hpp"
 #include "ui/login_view.hpp"
 #include "ui/pinyin_engine.hpp"
+#include "ui/profile_view.hpp"
 #include "ui/reader_view.hpp"
 #include "ui/search_view.hpp"
 #include "ui/shelf_view.hpp"
@@ -24,7 +25,7 @@ public:
     void request_quit();
 
 private:
-    enum class Screen { Login, Shelf, Search, Reader };
+    enum class Screen { Login, Shelf, Search, Profile, Reader };
 
     AppConfig cfg_;
     std::unique_ptr<Display> display_;
@@ -40,6 +41,7 @@ private:
     std::unique_ptr<LoginView> login_view_;
     std::unique_ptr<ShelfView> shelf_view_;
     std::unique_ptr<SearchView> search_view_;
+    std::unique_ptr<ProfileView> profile_view_;
     std::unique_ptr<ReaderView> reader_view_;
 
     Screen screen_ = Screen::Login;

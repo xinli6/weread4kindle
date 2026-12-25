@@ -27,6 +27,7 @@ set(CORE_SOURCES
     src/ui/pinyin_engine.cpp
     src/ui/search_view.cpp
     src/ui/shelf_view.cpp
+    src/ui/profile_view.cpp
     src/ui/reader_view.cpp
 )
 

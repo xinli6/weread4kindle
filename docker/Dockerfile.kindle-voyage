@@ -115,6 +115,7 @@ RUN mkdir -p build && cd build && \
     /src/src/ui/pinyin_engine.cpp \
     /src/src/ui/search_view.cpp \
     /src/src/ui/shelf_view.cpp \
+    /src/src/ui/profile_view.cpp \
     /src/src/ui/reader_view.cpp \
     /src/src/hal/kindle_display.cpp \
     /src/src/hal/kindle_input.cpp \

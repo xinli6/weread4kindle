@@ -15,6 +15,7 @@ enum class ShelfAction {
     None,
     OpenBook,
     OpenSearch,
+    OpenProfile,
     NeedLogin,
     Quit
 };
@@ -25,6 +26,8 @@ public:
 
     void enter();
     void resume(); // Instant return from Reader without blocking network reload
+    void clear_state();
+    const std::vector<BookItem>& books() const { return books_; }
     ShelfAction handle_event(const InputEvent& ev, BookItem& selected_book);
     void render(Canvas& canvas, Display& display, bool full_refresh);
 

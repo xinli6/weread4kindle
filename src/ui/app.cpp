@@ -36,6 +36,7 @@ int App::run() {
     login_view_ = std::make_unique<LoginView>(*auth_, font_);
     shelf_view_ = std::make_unique<ShelfView>(*api_, font_);
     search_view_ = std::make_unique<SearchView>(*api_, font_, pinyin_);
+    profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_);
     reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, cfg_, *display_, *input_);
 
     // Restore session or enter QR login
@@ -94,6 +95,10 @@ int App::run() {
                 screen_ = Screen::Search;
                 search_view_->enter();
                 search_view_->render(*canvas_, *display_, true);
+            } else if (act == ShelfAction::OpenProfile) {
+                screen_ = Screen::Profile;
+                profile_view_->enter(shelf_view_->books());
+                profile_view_->render(*canvas_, *display_, true);
             } else if (act == ShelfAction::OpenBook) {
                 last_read_book_ = chosen;
                 // Instant visual feedback before network/chapter load
@@ -132,6 +137,24 @@ int App::run() {
                 reader_view_->render(*canvas_, true);
             } else {
                 search_view_->render(*canvas_, *display_, false);
+            }
+        } else if (screen_ == Screen::Profile) {
+            auto act = profile_view_->handle_event(ev);
+            if (act == ProfileAction::Quit) {
+                running_ = false;
+            } else if (act == ProfileAction::BackToShelf) {
+                screen_ = Screen::Shelf;
+                shelf_view_->resume();
+                shelf_view_->render(*canvas_, *display_, true);
+            } else if (act == ProfileAction::Logout) {
+                auth_->logout();
+                shelf_view_->clear_state();
+                last_read_book_ = BookItem{};
+                screen_ = Screen::Login;
+                login_view_->enter();
+                login_view_->render(*canvas_, *display_, true);
+            } else {
+                profile_view_->render(*canvas_, *display_, false);
             }
         } else if (screen_ == Screen::Reader) {
             auto act = reader_view_->handle_event(ev);
@@ -229,6 +252,8 @@ void App::exit_lock_screen() {
         shelf_view_->render(*canvas_, *display_, true);
     } else if (screen_ == Screen::Search) {
         search_view_->render(*canvas_, *display_, true);
+    } else if (screen_ == Screen::Profile) {
+        profile_view_->render(*canvas_, *display_, true);
     } else {
         login_view_->render(*canvas_, *display_, true);
     }

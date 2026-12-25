@@ -12,6 +12,7 @@
 - **官方字体在线下载**：阅读菜单内直接预览并一键下载应用微信读书官方 28 款正版字体，同时兼容 `/mnt/us/fonts` 本地字体。
 - **后台静默整本下载**：点击「下载整本」后台自动缓存全书章节与插图，底部状态栏静默显示进度，书架封面自动标注「已下载」角标。
 - **书城搜索与离线谷歌拼音**：内置 AOSP 谷歌拼音输入法（支持整句连拼与简拼），支持搜索微信读书书城并一键加入书架。
+- **「我的」个人中心**：书架顶部一键进入，展示微信头像、昵称、阅读统计（藏书/已读完/在读/已离线/本次时长）并支持一键退出登录切换账号。
 
 ---
 
@@ -20,7 +21,7 @@
 > 前置条件：Kindle 已越狱，并安装了 **Scriptlet / SH_Integration**（支持在书库直接点击 `.sh` 启动）或 **KUAL**。
 
 1. **下载安装包**  
-   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v1.0.0-kindle-voyage.zip` 并解压。
+   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v1.1.0-kindle-voyage.zip` 并解压。
 2. **复制到 Kindle 根目录**  
    用数据线将 Kindle 连接电脑，把解压得到的 `extensions` 和 `documents` 两个文件夹**合并复制到 Kindle 磁盘根目录**（合并文件夹，不会覆盖你原有的书籍或其他插件）。
 3. **打开使用**  

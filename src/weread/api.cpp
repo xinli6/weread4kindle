@@ -831,4 +831,85 @@ bool WeReadApi::add_to_shelf(const std::string& book_id, std::string* err) {
     return false;
 }
 
+bool WeReadApi::fetch_user_profile(UserProfile& out, std::string* err) {
+    std::string vid = http_.get_cookie("wr_vid");
+    std::string cache_file = cfg_.data_dir + "/profile_cache.json";
+    std::string raw_json;
+    bool from_cache = false;
+
+    if (!vid.empty()) {
+        std::string url = "https://weread.qq.com/web/user?userVid=" + vid;
+        auto r = http_.get(url);
+        if (r.ok()) {
+            Json probe;
+            if (Json::parse(r.body, probe) && probe.is_object() &&
+                (probe["errCode"].as_int(0) == -2012 || probe["errcode"].as_int(0) == -2012)) {
+                if (try_renew_session()) {
+                    r = http_.get(url);
+                }
+            }
+            if (r.ok()) raw_json = r.body;
+        }
+    }
+
+    if (raw_json.empty()) {
+        std::ifstream ifs(cache_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            raw_json = ss.str();
+            from_cache = !raw_json.empty();
+        }
+    }
+
+    if (raw_json.empty()) {
+        out.user_vid = vid;
+        out.name = vid.empty() ? "微信读书用户" : ("用户 " + vid);
+        if (err) *err = "无法获取用户信息";
+        return false;
+    }
+
+    Json j;
+    if (!Json::parse(raw_json, j) || !j.is_object()) {
+        out.user_vid = vid;
+        out.name = "微信读书用户";
+        return false;
+    }
+    if (!from_cache) {
+        std::ofstream ofs(cache_file);
+        if (ofs.is_open()) ofs << raw_json;
+    }
+
+    out.user_vid = j["userVid"].is_number() ? std::to_string(j["userVid"].as_int64())
+                                            : j["userVid"].as_string(vid);
+    out.name = j["name"].as_string(vid.empty() ? "微信读书用户" : ("用户 " + vid));
+    out.avatar_url = j["avatar"].as_string();
+    out.location = j["location"].as_string();
+    if (j["medalInfo"].is_object()) {
+        out.medal_title = j["medalInfo"]["title"].as_string();
+    }
+    return true;
+}
+
+bool WeReadApi::fetch_avatar(const std::string& user_vid, const std::string& avatar_url,
+                             std::string& out_local_path) {
+    if (avatar_url.empty()) return false;
+    std::string dir = cfg_.cache_dir() + "/covers";
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string path = dir + "/avatar_" + (user_vid.empty() ? "me" : user_vid) + ".img";
+    if (file_nonempty(path)) {
+        out_local_path = path;
+        return true;
+    }
+    auto r = http_.get(avatar_url);
+    if (!r.ok() || r.body.size() < 128) return false;
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs.is_open()) return false;
+    ofs.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+    if (!ofs.good()) return false;
+    out_local_path = path;
+    return true;
+}
+
 } // namespace wr
