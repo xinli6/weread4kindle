@@ -21,16 +21,18 @@ class SearchView {
 public:
     SearchView(WeReadApi& api, FontEngine& font, PinyinEngine& pinyin);
 
-    void enter();
+    void enter(const std::vector<BookItem>& shelf_books = {});
     SearchAction handle_event(const InputEvent& ev, BookItem& selected_book);
     void render(Canvas& canvas, Display& display, bool force_full = false);
     bool shelf_modified() const { return shelf_modified_; }
 
 private:
     void update_pinyin();
-    void run_search();
+    void run_search(bool hide_kb);
+    void filter_shelf_results();
     void handle_keyboard_tap(int x, int y);
     void render_keyboard(Canvas& canvas);
+    void render_book_detail(Canvas& canvas);
     void pop_last_utf8_char(std::string& s);
 
     WeReadApi& api_;
@@ -46,7 +48,13 @@ private:
     bool shift_on_ = false;
     bool kb_visible_ = true;
 
+    std::vector<BookItem> shelf_books_;
+    std::vector<SearchBookResult> shelf_results_;
     std::vector<SearchBookResult> results_;
+    int active_tab_ = 1; // 0 = 书架, 1 = 全部结果
+    bool detail_visible_ = false;
+    SearchBookResult detail_book_;
+    std::string detail_status_;
     std::vector<std::string> hot_keywords_;
     bool hot_loaded_ = false;
     int result_page_ = 0;

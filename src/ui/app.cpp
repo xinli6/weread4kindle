@@ -37,7 +37,7 @@ int App::run() {
     shelf_view_ = std::make_unique<ShelfView>(*api_, font_);
     search_view_ = std::make_unique<SearchView>(*api_, font_, pinyin_);
     profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_);
-    reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, cfg_, *display_, *input_);
+    reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
 
     // Restore session or enter QR login (prefer cached shelf for instant startup!)
     if (auth_->restore_session()) {
@@ -93,7 +93,7 @@ int App::run() {
             } else if (act == ShelfAction::OpenSearch) {
                 if (!pinyin_.ready()) pinyin_.init(cfg_.data_dir);
                 screen_ = Screen::Search;
-                search_view_->enter();
+                search_view_->enter(shelf_view_->books());
                 search_view_->render(*canvas_, *display_, true);
             } else if (act == ShelfAction::OpenProfile) {
                 screen_ = Screen::Profile;

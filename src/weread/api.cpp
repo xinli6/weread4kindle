@@ -1181,11 +1181,261 @@ bool WeReadApi::search_books(const std::string& keyword, std::vector<SearchBookR
         sr.book.cover_url = bi["cover"].as_string();
         sr.book.format = bi["format"].as_string("epub");
         sr.intro = bi["intro"].as_string();
+        sr.category = bi["category"].as_string();
+        sr.publisher = bi["publisher"].as_string();
+        int nr = bi["newRating"].as_int(0);
+        if (nr > 0) sr.rating_pct = (nr > 100) ? (nr / 10) : nr;
         sr.on_shelf = (entry["readingStatus"].as_int(0) > 0);
         if (!sr.book.book_id.empty()) out.push_back(std::move(sr));
     }
     log_info("WeReadApi", "Search '" + keyword + "' returned " + std::to_string(out.size()) + " books");
     return true;
+}
+
+bool WeReadApi::search_in_book(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                               const std::string& keyword, std::vector<BookSearchHit>& out,
+                               std::string* err) {
+    out.clear();
+    if (book_id.empty() || keyword.empty()) return true;
+
+    std::map<int, std::string> ch_titles;
+    for (const auto& ch : chapters) ch_titles[ch.chapter_uid] = ch.title;
+
+    auto clean_snippet = [](const std::string& s) -> std::string {
+        std::string r;
+        r.reserve(s.size());
+        bool prev_sp = true;
+        for (unsigned char c : s) {
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!prev_sp) { r.push_back(' '); prev_sp = true; }
+            } else {
+                r.push_back(static_cast<char>(c));
+                prev_sp = false;
+            }
+        }
+        while (!r.empty() && r.back() == ' ') r.pop_back();
+        return r;
+    };
+
+    // 1. Online WeRead full-book search (for standard books; searches entire book even if uncached!)
+    bool online_ok = false;
+    if (book_id.rfind("MP_", 0) != 0) {
+        std::string url = "https://weread.qq.com/web/book/search?bookId=" +
+                          weread_percent_encode(book_id) + "&keyword=" +
+                          weread_percent_encode(keyword) +
+                          "&maxIdx=0&count=30&fragmentSize=100&onlyCount=0";
+        auto r = http_.get(url);
+        Json j;
+        if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+            int ec = j["errCode"].as_int(0);
+            if (ec == 0) ec = j["errcode"].as_int(0);
+            if (ec == -2012) {
+                HttpClient anon;
+                r = anon.get(url);
+                if (r.ok()) Json::parse(r.body, j);
+            }
+            if (j.is_object() && j["result"].is_array()) {
+                online_ok = true;
+                for (const auto& item : j["result"].as_array()) {
+                    if (!item.is_object()) continue;
+                    BookSearchHit h;
+                    h.chapter_uid = item["chapterUid"].as_int(0);
+                    auto it = ch_titles.find(h.chapter_uid);
+                    h.chapter_title = (it != ch_titles.end()) ? it->second : ("第" + std::to_string(h.chapter_uid) + "章");
+                    h.snippet = clean_snippet(item["abstract"].as_string());
+                    h.char_offset = item["keywordStart"].as_int(item["absStart"].as_int(0));
+                    h.keyword = keyword;
+                    if (!h.snippet.empty() && h.chapter_uid > 0) {
+                        out.push_back(std::move(h));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Local offline fallback (or MP articles): scan all locally cached chapters cleanly
+    if (!online_ok) {
+        auto utf8_safe_back = [](const std::string& s, size_t pos, size_t bytes) -> size_t {
+            size_t p = (pos > bytes) ? (pos - bytes) : 0;
+            while (p < pos && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) ++p;
+            return p;
+        };
+        auto utf8_safe_fwd = [](const std::string& s, size_t pos, size_t bytes) -> size_t {
+            size_t p = std::min(s.size(), pos + bytes);
+            while (p < s.size() && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) ++p;
+            return p;
+        };
+
+        for (const auto& ch : chapters) {
+            if (out.size() >= 30) break;
+            std::string path = chapter_cache_path(book_id, ch.chapter_uid, ch.review_id);
+            std::ifstream ifs(path);
+            if (!ifs.is_open()) continue;
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            std::string html = ss.str();
+            if (html.empty()) continue;
+
+            auto blocks = Paginator::html_to_blocks(html, book_id);
+            size_t offset_acc = 0;
+            for (const auto& blk : blocks) {
+                if (out.size() >= 30) break;
+                if (blk.kind != ContentBlock::Kind::Paragraph || blk.text.empty()) continue;
+                size_t found = blk.text.find(keyword);
+                if (found != std::string::npos) {
+                    size_t sb = utf8_safe_back(blk.text, found, 36);
+                    size_t se = utf8_safe_fwd(blk.text, found + keyword.size(), 90);
+                    BookSearchHit h;
+                    h.chapter_uid = ch.chapter_uid;
+                    h.chapter_title = ch.title;
+                    h.snippet = (sb > 0 ? "..." : "") + clean_snippet(blk.text.substr(sb, se - sb)) +
+                                (se < blk.text.size() ? "..." : "");
+                    h.char_offset = static_cast<int>(offset_acc + found);
+                    h.keyword = keyword;
+                    out.push_back(std::move(h));
+                }
+                offset_acc += blk.text.size();
+            }
+        }
+        if (out.empty() && err && book_id.rfind("MP_", 0) != 0) {
+            *err = "离线模式：仅在已缓存章节中搜索，未找到匹配内容";
+        }
+    }
+    return true;
+}
+
+bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                                 std::vector<BookNoteItem>& out, std::string* err) {
+    out.clear();
+    if (book_id.empty()) return false;
+
+    std::map<int, std::string> ch_titles;
+    std::map<int, int> ch_order;
+    for (size_t i = 0; i < chapters.size(); ++i) {
+        ch_titles[chapters[i].chapter_uid] = chapters[i].title;
+        ch_order[chapters[i].chapter_uid] = static_cast<int>(i);
+    }
+
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string cache_path = dir + "/notes.json";
+
+    auto fetch_json = [&](const std::string& url, Json& parsed) -> bool {
+        auto r = http_.get(url);
+        if (!r.ok() || !Json::parse(r.body, parsed) || !parsed.is_object()) return false;
+        int ec = parsed["errCode"].as_int(0);
+        if (ec == 0) ec = parsed["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.get(url);
+            if (!r.ok() || !Json::parse(r.body, parsed) || !parsed.is_object()) return false;
+            ec = parsed["errCode"].as_int(0);
+            if (ec == 0) ec = parsed["errcode"].as_int(0);
+        }
+        return ec == 0;
+    };
+
+    std::string enc_id = weread_percent_encode(book_id);
+    bool any_net = false;
+
+    // 1. Fetch user's highlights (划线)
+    Json bm_j;
+    if (fetch_json("https://weread.qq.com/web/book/bookmarklist?bookId=" + enc_id, bm_j)) {
+        any_net = true;
+        if (bm_j["updated"].is_array()) {
+            for (const auto& item : bm_j["updated"].as_array()) {
+                if (!item.is_object()) continue;
+                std::string txt = item["markText"].as_string();
+                if (txt.empty()) continue;
+                BookNoteItem n;
+                n.chapter_uid = item["chapterUid"].as_int(0);
+                n.chapter_title = item["chapterName"].as_string();
+                if (n.chapter_title.empty()) {
+                    auto it = ch_titles.find(n.chapter_uid);
+                    if (it != ch_titles.end()) n.chapter_title = it->second;
+                }
+                n.mark_text = std::move(txt);
+                n.create_time = item["createTime"].as_int64(0);
+                out.push_back(std::move(n));
+            }
+        }
+    }
+
+    // 2. Fetch user's thoughts / comments (我的想法)
+    Json rev_j;
+    if (fetch_json("https://weread.qq.com/web/review/list?bookId=" + enc_id +
+                   "&listType=11&mine=1&synckey=0", rev_j)) {
+        any_net = true;
+        if (rev_j["reviews"].is_array()) {
+            for (const auto& entry : rev_j["reviews"].as_array()) {
+                if (!entry.is_object()) continue;
+                const Json& rev = entry["review"].is_object() ? entry["review"] : entry;
+                std::string content = rev["content"].as_string();
+                std::string abs = rev["abstract"].as_string();
+                if (content.empty() && abs.empty()) continue;
+                BookNoteItem n;
+                n.chapter_uid = rev["chapterUid"].as_int(0);
+                n.chapter_title = rev["chapterTitle"].as_string();
+                if (n.chapter_title.empty()) {
+                    auto it = ch_titles.find(n.chapter_uid);
+                    if (it != ch_titles.end()) n.chapter_title = it->second;
+                }
+                n.mark_text = std::move(abs);
+                n.thought = std::move(content);
+                n.create_time = rev["createTime"].as_int64(0);
+                out.push_back(std::move(n));
+            }
+        }
+    }
+
+    if (any_net) {
+        std::sort(out.begin(), out.end(), [&](const BookNoteItem& a, const BookNoteItem& b) {
+            int oa = ch_order.count(a.chapter_uid) ? ch_order[a.chapter_uid] : 999999;
+            int ob = ch_order.count(b.chapter_uid) ? ch_order[b.chapter_uid] : 999999;
+            if (oa != ob) return oa < ob;
+            return a.create_time < b.create_time;
+        });
+        // Cache notes locally for offline viewing
+        Json cj = Json::object();
+        Json arr = Json::array();
+        for (const auto& n : out) {
+            Json it = Json::object();
+            it["chapterUid"] = n.chapter_uid;
+            it["chapterTitle"] = n.chapter_title;
+            it["markText"] = n.mark_text;
+            it["thought"] = n.thought;
+            it["createTime"] = n.create_time;
+            arr.push_back(std::move(it));
+        }
+        cj["notes"] = std::move(arr);
+        std::ofstream ofs(cache_path);
+        if (ofs.is_open()) ofs << cj.dump();
+        log_info("WeReadApi", "Fetched " + std::to_string(out.size()) + " notes/highlights for " + book_id);
+        return true;
+    }
+
+    // Offline fallback: load cached notes.json
+    std::ifstream ifs(cache_path);
+    if (ifs.is_open()) {
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        Json cj;
+        if (Json::parse(ss.str(), cj) && cj.is_object() && cj["notes"].is_array()) {
+            for (const auto& it : cj["notes"].as_array()) {
+                BookNoteItem n;
+                n.chapter_uid = it["chapterUid"].as_int(0);
+                n.chapter_title = it["chapterTitle"].as_string();
+                n.mark_text = it["markText"].as_string();
+                n.thought = it["thought"].as_string();
+                n.create_time = it["createTime"].as_int64(0);
+                out.push_back(std::move(n));
+            }
+            return true;
+        }
+    }
+
+    if (err) *err = "笔记加载失败，请检查网络连接";
+    return false;
 }
 
 bool WeReadApi::add_to_shelf(const std::string& book_id, std::string* err) {

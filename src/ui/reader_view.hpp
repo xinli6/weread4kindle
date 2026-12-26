@@ -5,6 +5,7 @@
 #include "render/canvas.hpp"
 #include "render/font_engine.hpp"
 #include "render/paginator.hpp"
+#include "ui/pinyin_engine.hpp"
 #include "weread/api.hpp"
 #include "weread/sync.hpp"
 #include <atomic>
@@ -23,8 +24,8 @@ enum class ReaderAction {
 
 class ReaderView {
 public:
-    ReaderView(WeReadApi& api, SyncService& sync, FontEngine& font, AppConfig& cfg,
-               Display& display, Input& input);
+    ReaderView(WeReadApi& api, SyncService& sync, FontEngine& font, PinyinEngine& pinyin,
+               AppConfig& cfg, Display& display, Input& input);
     ~ReaderView();
 
     bool open_book(const BookItem& book);
@@ -43,6 +44,7 @@ private:
         FontPicker,    // Official half-screen font list (live preview in top half!)
         Brightness,    // Official half-screen frontlight control
         Toc,           // Chapter list
+        BookSearch,    // In-book full-text instant search
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
 
@@ -61,7 +63,17 @@ private:
     void render_font_panel(Canvas& canvas);
     void render_brightness_panel(Canvas& canvas);
     void render_toc_overlay(Canvas& canvas);
+    void render_book_search(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
+
+    // In-book search helpers
+    void open_book_search();
+    void update_bs_pinyin();
+    void run_book_search(bool hide_kb);
+    void handle_bs_keyboard_tap(int x, int y);
+    void jump_to_search_hit(const BookSearchHit& hit);
+    void load_book_notes(bool force_reload = false);
+    void jump_to_note(const BookNoteItem& note);
 
     // Hierarchical TOC helpers
     int toc_min_level() const;
@@ -73,6 +85,7 @@ private:
     WeReadApi& api_;
     SyncService& sync_;
     FontEngine& font_;
+    PinyinEngine& pinyin_;
     AppConfig& cfg_;
     Display& display_;
     Input& input_;
@@ -99,6 +112,31 @@ private:
     int toc_page_ = 0;
     bool toc_top_only_ = false;
     std::set<int> toc_collapsed_groups_;
+
+    // My Book Notes (highlights + thoughts) inside TOC overlay
+    bool toc_show_notes_ = false;
+    std::vector<BookNoteItem> notes_;
+    bool notes_loaded_ = false;
+    int notes_page_ = 0;
+    std::string notes_status_;
+
+    // In-book full-text instant search state
+    std::string bs_query_;
+    std::string bs_raw_pinyin_;
+    std::string bs_seg_pinyin_;
+    std::vector<std::string> bs_candidates_;
+    int bs_cand_offset_ = 0;
+    bool bs_chinese_mode_ = true;
+    bool bs_shift_on_ = false;
+    bool bs_kb_visible_ = true;
+    std::vector<BookSearchHit> bs_hits_;
+    int bs_page_ = 0;
+    std::string bs_status_;
+
+    // Jump-back state (return to previous page after in-book search or TOC jump)
+    bool has_jump_back_ = false;
+    int jump_back_chapter_ = 0;
+    int jump_back_page_ = 0;
     int turns_since_full_ = 0;
     bool dirty_ = true;
     bool footer_dirty_ = false;

@@ -56,7 +56,26 @@ struct FontItem {
 struct SearchBookResult {
     BookItem book;
     std::string intro;
+    std::string category;
+    std::string publisher;
+    int rating_pct = 0;      // 0..100 (e.g. 92 -> 92% 推荐)
     bool on_shelf = false;
+};
+
+struct BookSearchHit {
+    int chapter_uid = 0;
+    std::string chapter_title;
+    std::string snippet;
+    int char_offset = 0;
+    std::string keyword;
+};
+
+struct BookNoteItem {
+    int chapter_uid = 0;
+    std::string chapter_title;
+    std::string mark_text;   // Highlighted passage from the book
+    std::string thought;     // User's personal note/comment (empty for pure highlight)
+    int64_t create_time = 0;
 };
 
 struct UserProfile {
@@ -111,9 +130,14 @@ public:
                                 const HttpClient::ProgressCb& progress_cb = nullptr,
                                 std::string* err = nullptr);
 
-    // Search WeRead bookstore, fetch real hot search terms, and add books to user's bookshelf
+    // Search WeRead bookstore, in-book full-text search, real hot search terms, and add books to shelf
     bool fetch_hot_search(std::vector<std::string>& out, std::string* err = nullptr);
     bool search_books(const std::string& keyword, std::vector<SearchBookResult>& out, std::string* err = nullptr);
+    bool search_in_book(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                        const std::string& keyword, std::vector<BookSearchHit>& out,
+                        std::string* err = nullptr);
+    bool fetch_book_notes(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                          std::vector<BookNoteItem>& out, std::string* err = nullptr);
     bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
 
     // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally
