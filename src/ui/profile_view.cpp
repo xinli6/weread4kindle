@@ -54,10 +54,12 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
             return ProfileAction::None;
         }
 
+        const int W = view_w_;
+        const int H = view_h_;
         if (confirm_logout_) {
-            // Inline confirmation buttons (y: 1180..1280): [取消] left, [确认退出] right
-            if (ev.y >= 1160 && ev.y <= 1300) {
-                if (ev.x < 536) {
+            // Inline confirmation buttons anchored from bottom H
+            if (ev.y >= H - 290 && ev.y <= H - 140) {
+                if (ev.x < W / 2) {
                     confirm_logout_ = false;
                     dirty_ = true;
                     return ProfileAction::None;
@@ -74,8 +76,8 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
             return ProfileAction::None;
         }
 
-        // [退出登录 / 切换账号] button (y: 1150..1260)
-        if (ev.y >= 1140 && ev.y <= 1280 && ev.x >= 120 && ev.x <= 952) {
+        // [退出登录 / 切换账号] button anchored from bottom H
+        if (ev.y >= H - 310 && ev.y <= H - 160 && ev.x >= 120 && ev.x <= W - 120) {
             confirm_logout_ = true;
             dirty_ = true;
             return ProfileAction::None;
@@ -90,6 +92,8 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
 
     const int W = canvas.width();
     const int H = canvas.height();
+    view_w_ = W;
+    view_h_ = H;
     canvas.clear(255);
 
     // Top bar
@@ -180,9 +184,9 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     int hw = font_.measure_width(hint, 24);
     font_.draw_text(canvas, (W - hw) / 2, 1054, hint, 24, 90);
 
-    // ---- Account Action / Logout Section (y: 1150..1280) ----
+    // ---- Account Action / Logout Section (anchored from bottom H) ----
     if (!confirm_logout_) {
-        int bx = 140, by = 1156, bw = W - 280, bh = 96;
+        int bx = 140, by = H - 292, bw = W - 280, bh = 96;
         canvas.stroke_rect(bx, by, bw, bh, 3, 0);
         std::string lbl = "退出登录 / 切换账号";
         int lw = font_.measure_width(lbl, 34, true);
@@ -190,23 +194,24 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     } else {
         std::string q = "确认退出当前账号并重新扫码登录？";
         int qw = font_.measure_width(q, 30);
-        font_.draw_text(canvas, (W - qw) / 2, 1146, q, 30, 0);
+        font_.draw_text(canvas, (W - qw) / 2, H - 302, q, 30, 0);
 
+        int btn_w = std::min(380, (W - 280) / 2);
         // [取消]
-        int c_x = 120, c_y = 1180, c_w = 380, c_h = 92;
-        canvas.stroke_rect(c_x, c_y, c_w, c_h, 2, 0);
+        int c_x = 120, c_y = H - 268, c_h = 92;
+        canvas.stroke_rect(c_x, c_y, btn_w, c_h, 2, 0);
         int cw = font_.measure_width("取消", 34);
-        font_.draw_text(canvas, c_x + (c_w - cw) / 2, c_y + 58, "取消", 34, 0);
+        font_.draw_text(canvas, c_x + (btn_w - cw) / 2, c_y + 58, "取消", 34, 0);
 
         // [确认退出]
-        int ok_x = W - 120 - 380, ok_y = 1180, ok_w = 380, ok_h = 92;
-        canvas.fill_rect(ok_x, ok_y, ok_w, ok_h, 0);
+        int ok_x = W - 120 - btn_w, ok_y = H - 268, ok_h = 92;
+        canvas.fill_rect(ok_x, ok_y, btn_w, ok_h, 0);
         int okw = font_.measure_width("确认退出", 34, true);
-        font_.draw_text(canvas, ok_x + (ok_w - okw) / 2, ok_y + 58, "确认退出", 34, 255, true);
+        font_.draw_text(canvas, ok_x + (btn_w - okw) / 2, ok_y + 58, "确认退出", 34, 255, true);
     }
 
     // Subtle footer version
-    std::string ver = "微信读书 for Kindle · v1.1.1";
+    std::string ver = "微信读书 for Kindle · v2.0.0";
     int vw = font_.measure_width(ver, 22);
     font_.draw_text(canvas, (W - vw) / 2, H - 42, ver, 22, 100);
 

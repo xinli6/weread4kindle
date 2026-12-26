@@ -40,9 +40,11 @@ private:
     std::vector<BookItem> books_;
     std::map<std::string, GrayImage> cover_cache_;
     int page_ = 0;
-    static constexpr int kCols = 3;
-    static constexpr int kRows = 3;
-    static constexpr int kItemsPerPage = kCols * kRows; // 9 large covers per page
+    int view_w_ = 1072;
+    int view_h_ = 1448;
+    int cols_ = 3;
+    int rows_ = 3;
+    int items_per_page() const { return cols_ * rows_; }
     std::string status_msg_;
     bool dirty_ = true;
 };

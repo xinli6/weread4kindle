@@ -41,6 +41,8 @@ private:
     int reading_books_ = 0;
     int offline_books_ = 0;
 
+    int view_w_ = 1072;
+    int view_h_ = 1448;
     bool confirm_logout_ = false;
     bool dirty_ = true;
 };

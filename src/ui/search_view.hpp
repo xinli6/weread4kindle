@@ -48,6 +48,8 @@ private:
     std::vector<SearchBookResult> results_;
     int result_page_ = 0;
     std::string status_msg_;
+    int view_w_ = 1072;
+    int view_h_ = 1448;
     bool shelf_modified_ = false;
     bool dirty_ = true;
     bool fast_kb_refresh_ = false;

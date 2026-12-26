@@ -1,6 +1,13 @@
 # 微信读书 for Kindle (`weread4kindle`)
 
-专为**越狱 Kindle**（首发适配 **Kindle Voyage**，300 PPI Carta 墨水屏）从零开发的原生 C++17 微信读书客户端。直接驱动 `/dev/fb0`（`mxcfb` EPDC）与 Linux `evdev`，无任何第三方运行环境依赖，单二进制 ~2 MB，冷启动极快、省电流畅。
+专为**越狱 Kindle**从零开发的原生 C++17 微信读书客户端，**单一安装包通吃全系主流机型**：
+- **Kindle Voyage**（`1072×1448`，支持压感物理翻页键）
+- **Kindle 2024 / KT6**（`1072×1448`，MTK `hwtcon` 驱动）
+- **Kindle Paperwhite 5 (PW5)**（`1236×1648`，MTK `hwtcon` 驱动）
+- **Kindle Scribe 2022**（`1860×2480`，MTK `hwtcon` 驱动，10.2 寸自动 4×4 大屏书架与 18 行目录）
+- 同时兼容 Paperwhite 4（Rex）、Oasis 2/3（Zelda）等 i.MX 机型
+
+直接驱动 `/dev/fb0`（自动探测 MTK `hwtcon` / Zelda / Rex / i.MX6SL `mxcfb`）与 Linux `evdev`，无任何第三方运行环境依赖，单二进制 ~2 MB，冷启动极快、省电流畅。
 
 ## 核心功能
 
@@ -21,9 +28,9 @@
 > 前置条件：Kindle 已越狱，并安装了 **Scriptlet / SH_Integration**（支持在书库直接点击 `.sh` 启动）或 **KUAL**。
 
 1. **下载安装包**  
-   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v1.1.1-kindle-voyage.zip` 并解压。
+   前往右侧 [**Releases**](https://github.com/xinli6/weread4kindle/releases) 页面，下载最新版的 `weread4kindle-v2.0.0-kindle-universal.zip` 并解压。
 2. **复制到 Kindle 根目录**  
-   用数据线将 Kindle 连接电脑，把解压得到的 `extensions` 和 `documents` 两个文件夹**合并复制到 Kindle 磁盘根目录**（合并文件夹，不会覆盖你原有的书籍或其他插件）。
+   用数据线将 Kindle 连接电脑（Kindle 2024 / PW5 / Scribe 2022 等 MTP 机型在 macOS 可用官方「USB File Manager」或「Android File Transfer」），把解压得到的 `extensions` 和 `documents` 两个文件夹**合并复制到 Kindle 根目录**（合并文件夹，不会覆盖你原有的书籍或其他插件）。
 3. **打开使用**  
    安全弹出并拔掉数据线：
    - **方式 A（推荐）**：直接在 Kindle 书库点击 **「微信读书」** 图标启动。

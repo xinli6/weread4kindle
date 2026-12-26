@@ -3,6 +3,8 @@
 
 #ifdef TARGET_KINDLE
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -30,7 +32,7 @@ struct mxcfb_alt_buffer_data {
     struct mxcfb_rect alt_update_region;
 };
 
-// Classic 64-byte mxcfb_update_data (i.MX5 / early i.MX6)
+// Classic 72-byte mxcfb_update_data (Kindle Voyage, PW2, PW3, KOA1)
 struct mxcfb_update_data_v1 {
     struct mxcfb_rect update_region;
     uint32_t waveform_mode;
@@ -54,9 +56,73 @@ struct mxcfb_update_data_std {
     struct mxcfb_alt_buffer_data alt_buffer_data;
 };
 
-constexpr unsigned long MXCFB_SEND_UPDATE_V1  = _IOW('F', 0x2E, struct mxcfb_update_data_v1);
-constexpr unsigned long MXCFB_SEND_UPDATE_STD = _IOW('F', 0x2E, struct mxcfb_update_data_std);
-constexpr unsigned long MXCFB_WAIT_FOR_UPDATE_COMPLETE = _IOW('F', 0x2F, uint32_t);
+// Kindle PW4 / KT4 (Rex) 80-byte mxcfb_update_data
+struct mxcfb_update_data_rex {
+    struct mxcfb_rect update_region;
+    uint32_t waveform_mode;
+    uint32_t update_mode;
+    uint32_t update_marker;
+    int temp;
+    unsigned int flags;
+    int dither_mode;
+    int quant_bit;
+    struct mxcfb_alt_buffer_data alt_buffer_data;
+    uint32_t hist_bw_waveform_mode;
+    uint32_t hist_gray_waveform_mode;
+};
+
+// Kindle Oasis 2 / 3 (Zelda) 88-byte mxcfb_update_data
+struct mxcfb_update_data_zelda {
+    struct mxcfb_rect update_region;
+    uint32_t waveform_mode;
+    uint32_t update_mode;
+    uint32_t update_marker;
+    int temp;
+    unsigned int flags;
+    int dither_mode;
+    int quant_bit;
+    struct mxcfb_alt_buffer_data alt_buffer_data;
+    uint32_t hist_bw_waveform_mode;
+    uint32_t hist_gray_waveform_mode;
+    uint32_t ts_pxp;
+    uint32_t ts_epdc;
+};
+
+// MediaTek (Kindle PW5, Kindle 2024 KT6, Scribe 2022) 96-byte hwtcon mxcfb_update_data_mtk
+struct mxcfb_swipe_data {
+    uint32_t direction;
+    uint32_t steps;
+};
+
+struct mxcfb_update_data_mtk {
+    struct mxcfb_rect update_region;
+    uint32_t waveform_mode;
+    uint32_t update_mode;
+    uint32_t update_marker;
+    int temp;
+    unsigned int flags;
+    int dither_mode;
+    int quant_bit;
+    struct mxcfb_alt_buffer_data alt_buffer_data;
+    struct mxcfb_swipe_data swipe_data;
+    uint32_t hist_bw_waveform_mode;
+    uint32_t hist_gray_waveform_mode;
+    uint32_t ts_pxp;
+    uint32_t ts_epdc;
+};
+
+struct mxcfb_update_marker_data {
+    uint32_t update_marker;
+    uint32_t collision_test;
+};
+
+constexpr unsigned long MXCFB_SEND_UPDATE_MTK   = _IOW('F', 0x2E, struct mxcfb_update_data_mtk);
+constexpr unsigned long MXCFB_SEND_UPDATE_ZELDA = _IOW('F', 0x2E, struct mxcfb_update_data_zelda);
+constexpr unsigned long MXCFB_SEND_UPDATE_REX   = _IOW('F', 0x2E, struct mxcfb_update_data_rex);
+constexpr unsigned long MXCFB_SEND_UPDATE_V1    = _IOW('F', 0x2E, struct mxcfb_update_data_v1);
+constexpr unsigned long MXCFB_SEND_UPDATE_STD   = _IOW('F', 0x2E, struct mxcfb_update_data_std);
+constexpr unsigned long MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1 = _IOW('F', 0x2F, uint32_t);
+constexpr unsigned long MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2 = _IOWR('F', 0x2F, struct mxcfb_update_marker_data);
 
 constexpr uint32_t WAVEFORM_MODE_DU   = 1;
 constexpr uint32_t WAVEFORM_MODE_GC16 = 2;
@@ -67,15 +133,24 @@ constexpr uint32_t UPDATE_MODE_PARTIAL = 0;
 constexpr uint32_t UPDATE_MODE_FULL    = 1;
 constexpr int TEMP_USE_AMBIENT         = 0x1000;
 
-constexpr const char* VOYAGE_BL_PATH      = "/sys/class/backlight/max77696-bl/brightness";
-constexpr const char* VOYAGE_BL_MAX_PATH  = "/sys/class/backlight/max77696-bl/max_brightness";
-constexpr const char* FRONTLIGHT_PATH     = "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity";
-
 int read_int_file(const char* path) {
     std::ifstream ifs(path);
     int v = -1;
     if (ifs >> v) return v;
     return -1;
+}
+
+int read_lipc_int(const char* prop) {
+    std::string cmd = std::string("lipc-get-prop com.lab126.powerd ") + prop + " 2>/dev/null";
+    FILE* fp = ::popen(cmd.c_str(), "r");
+    if (!fp) return -1;
+    char buf[64] = {};
+    int val = -1;
+    if (std::fgets(buf, sizeof(buf), fp)) {
+        val = std::atoi(buf);
+    }
+    ::pclose(fp);
+    return val;
 }
 
 } // namespace
@@ -177,48 +252,93 @@ public:
     }
 
     int get_frontlight() const override {
-        int raw = read_int_file(VOYAGE_BL_PATH);
-        if (raw >= 0) {
-            int max_b = read_int_file(VOYAGE_BL_MAX_PATH);
-            if (max_b <= 0) max_b = 255;
-            return (raw * 24 + max_b / 2) / max_b;
+        // Fast direct sysfs probe across Voyage, PW5, Kindle 2024 (KT6), Scribe 2022, PW4
+        struct BlPair { const char* val; const char* maxp; };
+        static constexpr BlPair kBlPaths[] = {
+            {"/sys/class/backlight/max77696-bl/brightness",   "/sys/class/backlight/max77696-bl/max_brightness"},
+            {"/sys/class/backlight/bl/brightness",            "/sys/class/backlight/bl/max_brightness"},
+            {"/sys/class/backlight/lm3630a_led/brightness",   "/sys/class/backlight/lm3630a_led/max_brightness"},
+            {"/sys/class/backlight/lm3630a_ledb/brightness",  "/sys/class/backlight/lm3630a_ledb/max_brightness"},
+            {"/sys/class/backlight/mxc_msp430.0/brightness",  "/sys/class/backlight/mxc_msp430.0/max_brightness"},
+        };
+        for (const auto& bp : kBlPaths) {
+            int raw = read_int_file(bp.val);
+            if (raw >= 0) {
+                int max_b = read_int_file(bp.maxp);
+                if (max_b <= 0) max_b = 255;
+                return (raw * 24 + max_b / 2) / max_b;
+            }
         }
-        return read_int_file(FRONTLIGHT_PATH);
+        int legacy = read_int_file("/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity");
+        if (legacy >= 0) return legacy;
+        return read_lipc_int("flIntensity");
     }
 
     bool set_frontlight(int level) override {
         if (level < 0) level = 0;
         if (level > 24) level = 24;
-        int max_b = read_int_file(VOYAGE_BL_MAX_PATH);
-        if (max_b > 0) {
-            std::ofstream ofs(VOYAGE_BL_PATH);
-            if (ofs.is_open()) {
-                ofs << ((level * max_b + 12) / 24) << "\n";
-                return ofs.good();
+
+        // Prefer powerd lipc on MTK Kindles (syncs warm/cool LEDs cleanly), fallback to direct sysfs
+        struct BlPair { const char* val; const char* maxp; };
+        static constexpr BlPair kBlPaths[] = {
+            {"/sys/class/backlight/max77696-bl/brightness",   "/sys/class/backlight/max77696-bl/max_brightness"},
+            {"/sys/class/backlight/bl/brightness",            "/sys/class/backlight/bl/max_brightness"},
+            {"/sys/class/backlight/lm3630a_led/brightness",   "/sys/class/backlight/lm3630a_led/max_brightness"},
+            {"/sys/class/backlight/lm3630a_ledb/brightness",  "/sys/class/backlight/lm3630a_ledb/max_brightness"},
+        };
+        for (const auto& bp : kBlPaths) {
+            int max_b = read_int_file(bp.maxp);
+            if (max_b > 0) {
+                std::ofstream ofs(bp.val);
+                if (ofs.is_open()) {
+                    ofs << ((level * max_b + 12) / 24) << "\n";
+                    if (ofs.good()) return true;
+                }
             }
         }
-        std::ofstream ofs(FRONTLIGHT_PATH);
-        if (!ofs.is_open()) return false;
-        ofs << level << "\n";
-        return ofs.good();
+        {
+            std::ofstream ofs("/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity");
+            if (ofs.is_open()) {
+                ofs << level << "\n";
+                if (ofs.good()) return true;
+            }
+        }
+        std::string cmd = "lipc-set-prop com.lab126.powerd flIntensity " + std::to_string(level) + " 2>/dev/null";
+        return ::system(cmd.c_str()) == 0;
     }
 
     int get_battery_percent() const override {
-        int pct = read_int_file("/sys/devices/system/wario_battery/wario_battery0/battery_capacity");
-        if (pct >= 0) return pct;
-        pct = read_int_file("/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity");
-        if (pct >= 0) return pct;
-        pct = read_int_file("/sys/class/power_supply/max77696-battery/capacity");
-        if (pct >= 0) return pct;
-        return read_int_file("/sys/class/power_supply/bd7181x_bat/capacity");
+        static constexpr const char* kBatPaths[] = {
+            "/sys/devices/system/wario_battery/wario_battery0/battery_capacity",
+            "/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity",
+            "/sys/class/power_supply/bd71827_bat/capacity",
+            "/sys/class/power_supply/bd7181x_bat/capacity",
+            "/sys/class/power_supply/max77796-battery/capacity",
+            "/sys/class/power_supply/max77696-battery/capacity",
+            "/sys/class/power_supply/battery/capacity",
+        };
+        for (const char* p : kBatPaths) {
+            int pct = read_int_file(p);
+            if (pct >= 0) return pct;
+        }
+        return read_lipc_int("battLevel");
     }
 
 private:
+    void wait_marker(uint32_t marker) {
+        if (marker == 0) return;
+        if (ioctl_variant_ == 5 || ioctl_variant_ == 4 || ioctl_variant_ == 3) {
+            // MTK / Zelda / Rex use mxcfb_update_marker_data (8-byte struct)
+            mxcfb_update_marker_data md{marker, 0};
+            if (::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2, &md) == 0) return;
+        }
+        ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &marker);
+    }
+
     void send_epdc_update(const Rect& r, RefreshMode mode) {
         // Wait for any previous full-flash update to finish so EPDC never drops/blanks the next frame
         if (last_full_marker_ != 0) {
-            uint32_t m = last_full_marker_;
-            ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &m);
+            wait_marker(last_full_marker_);
             last_full_marker_ = 0;
         }
 
@@ -243,6 +363,48 @@ private:
         if (um == UPDATE_MODE_FULL) {
             last_full_marker_ = marker;
         }
+
+        auto try_mtk = [&]() -> bool {
+            mxcfb_update_data_mtk u{};
+            u.update_region = {static_cast<uint32_t>(r.y), static_cast<uint32_t>(r.x),
+                               static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h)};
+            u.waveform_mode = wf;
+            u.update_mode = um;
+            u.update_marker = marker;
+            u.temp = TEMP_USE_AMBIENT;
+            u.flags = 0;
+            u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+            u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
+            return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_MTK, &u) == 0;
+        };
+
+        auto try_zelda = [&]() -> bool {
+            mxcfb_update_data_zelda u{};
+            u.update_region = {static_cast<uint32_t>(r.y), static_cast<uint32_t>(r.x),
+                               static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h)};
+            u.waveform_mode = wf;
+            u.update_mode = um;
+            u.update_marker = marker;
+            u.temp = TEMP_USE_AMBIENT;
+            u.flags = 0;
+            u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+            u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
+            return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_ZELDA, &u) == 0;
+        };
+
+        auto try_rex = [&]() -> bool {
+            mxcfb_update_data_rex u{};
+            u.update_region = {static_cast<uint32_t>(r.y), static_cast<uint32_t>(r.x),
+                               static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h)};
+            u.waveform_mode = wf;
+            u.update_mode = um;
+            u.update_marker = marker;
+            u.temp = TEMP_USE_AMBIENT;
+            u.flags = 0;
+            u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+            u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
+            return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_REX, &u) == 0;
+        };
 
         auto try_v1 = [&]() -> bool {
             mxcfb_update_data_v1 u{};
@@ -271,7 +433,16 @@ private:
         };
 
         if (ioctl_variant_ == 0) {
-            if (try_v1()) {
+            if (try_mtk()) {
+                ioctl_variant_ = 5;
+                log_info("KindleDisplay", "Locked EPDC ioctl: Kindle MTK hwtcon (96-byte)");
+            } else if (try_zelda()) {
+                ioctl_variant_ = 4;
+                log_info("KindleDisplay", "Locked EPDC ioctl: Kindle Zelda/Oasis (88-byte)");
+            } else if (try_rex()) {
+                ioctl_variant_ = 3;
+                log_info("KindleDisplay", "Locked EPDC ioctl: Kindle Rex/PW4 (80-byte)");
+            } else if (try_v1()) {
                 ioctl_variant_ = 1;
                 log_info("KindleDisplay", "Locked EPDC ioctl: Kindle i.MX6SL v1 (72-byte)");
             } else if (try_std()) {
@@ -280,6 +451,12 @@ private:
             } else {
                 log_warn("KindleDisplay", std::string("EPDC ioctl failed: ") + std::strerror(errno));
             }
+        } else if (ioctl_variant_ == 5) {
+            try_mtk();
+        } else if (ioctl_variant_ == 4) {
+            try_zelda();
+        } else if (ioctl_variant_ == 3) {
+            try_rex();
         } else if (ioctl_variant_ == 1) {
             try_v1();
         } else {

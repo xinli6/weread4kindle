@@ -9,10 +9,6 @@ namespace {
 constexpr int kGridTop    = 118;
 constexpr int kGridMargin = 48;
 constexpr int kColGap     = 40;
-constexpr int kCellW      = (1072 - kGridMargin * 2 - kColGap * 2) / 3; // 298px
-constexpr int kCellH      = 404;
-constexpr int kCoverW     = 214;
-constexpr int kCoverH     = 274;
 
 // Split UTF-8 title into up to 2 balanced lines that fit within max_w
 std::vector<std::string> wrap_two_lines(const std::string& text, FontEngine& font, int px, int max_w) {
@@ -68,7 +64,8 @@ void ShelfView::reload() {
 
 int ShelfView::total_pages() const {
     if (books_.empty()) return 1;
-    return static_cast<int>((books_.size() + kItemsPerPage - 1) / kItemsPerPage);
+    int per = std::max(1, items_per_page());
+    return static_cast<int>((books_.size() + per - 1) / per);
 }
 
 ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_book) {
@@ -89,31 +86,39 @@ ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_boo
         return ShelfAction::None;
     }
     if (ev.type == EventType::Tap) {
-        // Top bar buttons (y < 110): [搜索] [我的] [刷新] [退出]
+        const int W = view_w_;
+        const int H = view_h_;
+        // Top bar buttons (y < 110), right-aligned: [搜索] [我的] [刷新] [退出]
+        int btn_quit_x    = W - 28 - 104;
+        int btn_refresh_x = btn_quit_x - 12 - 116;
+        int btn_me_x      = btn_refresh_x - 12 - 116;
+        int btn_search_x  = btn_me_x - 12 - 116;
         if (ev.y < 110) {
-            if (ev.x >= 548 && ev.x < 678) {
+            if (ev.x >= btn_search_x - 8 && ev.x < btn_me_x - 6) {
                 return ShelfAction::OpenSearch;
-            } else if (ev.x >= 678 && ev.x < 806) {
+            } else if (ev.x >= btn_me_x - 6 && ev.x < btn_refresh_x - 6) {
                 return ShelfAction::OpenProfile;
-            } else if (ev.x >= 806 && ev.x < 934) {
+            } else if (ev.x >= btn_refresh_x - 6 && ev.x < btn_quit_x - 6) {
                 reload();
                 if (status_msg_.find("-2012") != std::string::npos) return ShelfAction::NeedLogin;
-            } else if (ev.x >= 934) {
+            } else if (ev.x >= btn_quit_x - 6) {
                 return ShelfAction::Quit;
             }
             return ShelfAction::None;
         }
-        // Bottom pagination bar (y > 1325)
-        if (ev.y > 1325) {
-            if (ev.x < 400 && page_ > 0) { --page_; dirty_ = true; }
-            else if (ev.x > 670 && page_ + 1 < total_pages()) { ++page_; dirty_ = true; }
+        // Bottom pagination bar (y > H - 120)
+        if (ev.y > H - 120) {
+            if (ev.x < W / 3 && page_ > 0) { --page_; dirty_ = true; }
+            else if (ev.x > (W * 2) / 3 && page_ + 1 < total_pages()) { ++page_; dirty_ = true; }
             return ShelfAction::None;
         }
-        // 3x3 large cover grid hit-test
-        if (ev.y >= kGridTop && ev.y < kGridTop + kRows * kCellH) {
-            int row = (ev.y - kGridTop) / kCellH;
-            int col = std::clamp((ev.x - kGridMargin) / (kCellW + kColGap), 0, kCols - 1);
-            size_t idx = static_cast<size_t>(page_ * kItemsPerPage + row * kCols + col);
+        // Responsive cover grid hit-test (3x3 on 6"-6.8", 4x4 on 10.2" Scribe)
+        int cell_w = (W - kGridMargin * 2 - kColGap * (cols_ - 1)) / cols_;
+        int cell_h = (H - kGridTop - 118) / rows_;
+        if (ev.y >= kGridTop && ev.y < kGridTop + rows_ * cell_h) {
+            int row = std::clamp((ev.y - kGridTop) / cell_h, 0, rows_ - 1);
+            int col = std::clamp((ev.x - kGridMargin) / (cell_w + kColGap), 0, cols_ - 1);
+            size_t idx = static_cast<size_t>(page_ * items_per_page() + row * cols_ + col);
             if (idx < books_.size()) {
                 selected_book = books_[idx];
                 return ShelfAction::OpenBook;
@@ -129,9 +134,17 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
 
     const int W = canvas.width();
     const int H = canvas.height();
+    view_w_ = W;
+    view_h_ = H;
+    cols_ = (W >= 1600) ? 4 : 3;
+    rows_ = (H >= 2000) ? 4 : 3;
+    const int cell_w = (W - kGridMargin * 2 - kColGap * (cols_ - 1)) / cols_;
+    const int cell_h = (H - kGridTop - 118) / rows_;
+    const int cover_h = std::max(180, cell_h - 130);
+    const int cover_w = std::min(cell_w - 24, static_cast<int>(cover_h * 0.78f));
     canvas.clear(255);
 
-    // Top bar: bold pure-black E-Ink header
+    // Top bar: bold pure-black E-Ink header (right-aligned action buttons adapt to any width)
     font_.draw_text(canvas, 44, 74, "微信读书", 42, 0, true);
     std::string sub = "书架·" + std::to_string(books_.size()) + "本";
     font_.draw_text(canvas, 224, 72, sub, 24, 40);
@@ -151,10 +164,14 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
         int lw = font_.measure_width(lbl, 28);
         font_.draw_text(canvas, x + (w - lw) / 2, 68, lbl, 28, 0);
     };
-    draw_top_btn(556, 116, "搜索");
-    draw_top_btn(684, 116, "我的");
-    draw_top_btn(812, 116, "刷新");
-    draw_top_btn(940, 104, "退出");
+    int btn_quit_x    = W - 28 - 104;
+    int btn_refresh_x = btn_quit_x - 12 - 116;
+    int btn_me_x      = btn_refresh_x - 12 - 116;
+    int btn_search_x  = btn_me_x - 12 - 116;
+    draw_top_btn(btn_search_x,  116, "搜索");
+    draw_top_btn(btn_me_x,      116, "我的");
+    draw_top_btn(btn_refresh_x, 116, "刷新");
+    draw_top_btn(btn_quit_x,    104, "退出");
 
     canvas.fill_rect(0, 108, W, 3, 0);
 
@@ -163,51 +180,52 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
     } else if (books_.empty()) {
         font_.draw_text(canvas, 60, 220, "书架暂无书籍，请点击右上角刷新", 28, 80);
     } else {
-        size_t start = static_cast<size_t>(page_ * kItemsPerPage);
-        size_t end = std::min(books_.size(), start + kItemsPerPage);
+        int per = items_per_page();
+        size_t start = static_cast<size_t>(page_ * per);
+        size_t end = std::min(books_.size(), start + per);
 
         for (size_t i = start; i < end; ++i) {
             int slot = static_cast<int>(i - start);
-            int row = slot / kCols;
-            int col = slot % kCols;
-            int cell_x = kGridMargin + col * (kCellW + kColGap);
-            int cell_y = kGridTop + row * kCellH;
+            int row = slot / cols_;
+            int col = slot % cols_;
+            int cell_x = kGridMargin + col * (cell_w + kColGap);
+            int cell_y = kGridTop + row * cell_h;
             const BookItem& b = books_[i];
 
-            int cx = cell_x + (kCellW - kCoverW) / 2;
+            int cx = cell_x + (cell_w - cover_w) / 2;
             int cy = cell_y + 12;
 
             // Subtle E-Ink drop shadow behind cover
-            canvas.fill_rect(cx + 5, cy + 5, kCoverW, kCoverH, 210);
-            canvas.fill_rect(cx, cy, kCoverW, kCoverH, 248);
+            canvas.fill_rect(cx + 5, cy + 5, cover_w, cover_h, 210);
+            canvas.fill_rect(cx, cy, cover_w, cover_h, 248);
 
             // Load and draw full-bleed 16-level dithered E-Ink cover (in-memory cached for instant redraws)
             bool drew_cover = false;
             auto cit = cover_cache_.find(b.book_id);
-            if (cit != cover_cache_.end()) {
+            if (cit != cover_cache_.end() && cit->second.width == cover_w && cit->second.height == cover_h) {
                 canvas.blit_gray(cx, cy, cit->second.width, cit->second.height, cit->second.pixels.data());
                 drew_cover = true;
             } else {
                 std::string cover_path;
                 GrayImage gi;
                 if (api_.fetch_cover(b.book_id, b.cover_url, cover_path) &&
-                    load_eink_image(cover_path, kCoverW, kCoverH, gi, ImageFitMode::Cover)) {
+                    load_eink_image(cover_path, cover_w, cover_h, gi, ImageFitMode::Cover)) {
                     canvas.blit_gray(cx, cy, gi.width, gi.height, gi.pixels.data());
                     if (cover_cache_.size() >= 36) cover_cache_.clear();
-                    cover_cache_.emplace(b.book_id, std::move(gi));
+                    cover_cache_[b.book_id] = std::move(gi);
                     drew_cover = true;
                 }
             }
 
             if (!drew_cover) {
                 // Elegant minimalist fallback cover with book title
-                canvas.draw_vline(cx + 16, cy + 2, kCoverH - 4, 170);
-                font_.draw_text_clipped(canvas, cx + 28, cy + 120, kCoverW - 42, b.title, 26, 20);
-                font_.draw_text_clipped(canvas, cx + 28, cy + 160, kCoverW - 42, b.author, 20, 100);
+                canvas.draw_vline(cx + 16, cy + 2, cover_h - 4, 170);
+                font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 - 14, cover_w - 42, b.title, 26, 20);
+                font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 + 26, cover_w - 42, b.author, 20, 100);
             }
 
             // Crisp cover frame border
-            canvas.stroke_rect(cx, cy, kCoverW, kCoverH, 2, 30);
+            canvas.stroke_rect(cx, cy, cover_w, cover_h, 2, 30);
 
             // Offline downloaded badge in top-left corner of cover
             if (api_.is_book_offline(b.book_id)) {
@@ -225,26 +243,26 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
                 int pw = font_.measure_width(ptxt, 20);
                 int pill_w = pw + 18;
                 int pill_h = 30;
-                int px = cx + kCoverW - pill_w - 6;
-                int py = cy + kCoverH - pill_h - 6;
+                int px = cx + cover_w - pill_w - 6;
+                int py = cy + cover_h - pill_h - 6;
                 canvas.fill_rect(px, py, pill_w, pill_h, 0);
                 font_.draw_text(canvas, px + 9, py + 22, ptxt, 20, 255);
             }
 
             // Book title (bold pure-black 30px, up to 2 crisp wrapped lines) & dark author below cover
-            int title_y = cy + kCoverH + 38;
-            auto tlines = wrap_two_lines(b.title, font_, 30, kCellW);
+            int title_y = cy + cover_h + 38;
+            auto tlines = wrap_two_lines(b.title, font_, 30, cell_w);
             for (size_t li = 0; li < tlines.size() && li < 2; ++li) {
                 int tw = font_.measure_width(tlines[li], 30);
-                int tx = (tw < kCellW) ? (cell_x + (kCellW - tw) / 2) : cell_x;
-                font_.draw_text_clipped(canvas, tx, title_y + static_cast<int>(li) * 36, kCellW, tlines[li], 30, 0);
+                int tx = (tw < cell_w) ? (cell_x + (cell_w - tw) / 2) : cell_x;
+                font_.draw_text_clipped(canvas, tx, title_y + static_cast<int>(li) * 36, cell_w, tlines[li], 30, 0);
             }
 
             if (!b.author.empty()) {
                 int ay = title_y + static_cast<int>(tlines.size()) * 36;
                 int aw = font_.measure_width(b.author, 22);
-                int ax = (aw < kCellW) ? (cell_x + (kCellW - aw) / 2) : cell_x;
-                font_.draw_text_clipped(canvas, ax, ay, kCellW, b.author, 22, 60);
+                int ax = (aw < cell_w) ? (cell_x + (cell_w - aw) / 2) : cell_x;
+                font_.draw_text_clipped(canvas, ax, ay, cell_w, b.author, 22, 60);
             }
         }
     }

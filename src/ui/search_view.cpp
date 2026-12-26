@@ -79,11 +79,12 @@ void SearchView::run_search() {
 }
 
 void SearchView::handle_keyboard_tap(int x, int y) {
-    constexpr int W = 1072;
-    constexpr int kKbTop = 760;
+    const int W = view_w_;
+    const int H = view_h_;
+    const int kKbTop = H - 688;
 
-    // 1. Candidate bar (y: 824..920, 4 wide candidates per page)
-    if (y >= 824 && y < 922) {
+    // 1. Candidate bar (kKbTop + 64 .. kKbTop + 162, 4 wide candidates per page)
+    if (y >= kKbTop + 64 && y < kKbTop + 162) {
         if (candidates_.empty()) return;
         if (x < 96) {
             cand_offset_ = std::max(0, cand_offset_ - 4);
@@ -109,9 +110,9 @@ void SearchView::handle_keyboard_tap(int x, int y) {
         return;
     }
 
-    // 2. QWERTY rows (y: 928..1314, 3 rows x 128px)
-    if (y >= 928 && y < 1314) {
-        int row = (y - 928) / 128;
+    // 2. QWERTY rows (kKbTop + 168 .. kKbTop + 554, 3 rows x 128px)
+    if (y >= kKbTop + 168 && y < kKbTop + 554) {
+        int row = (y - (kKbTop + 168)) / 128;
         if (row == 0) {
             int col = std::clamp((x - 16) * 10 / (W - 32), 0, 9);
             char c = kRow0[col][0];
@@ -144,20 +145,19 @@ void SearchView::handle_keyboard_tap(int x, int y) {
         return;
     }
 
-    // 3. Bottom action row (y: 1314..1448): [中/英] [清空] [空格] [收起] [搜索]
-    if (y >= 1314 && y >= kKbTop) {
-        if (x < 190) {
-            // Toggle Chinese / English
+    // 3. Bottom action row (kKbTop + 554 .. H): [中/英] [清空] [空格] [收起] [搜索]
+    if (y >= kKbTop + 554) {
+        if (x < W * 18 / 100) {
             if (!raw_pinyin_.empty()) { query_text_ += raw_pinyin_; raw_pinyin_.clear(); }
             chinese_mode_ = !chinese_mode_;
             update_pinyin();
             dirty_ = true; fast_kb_refresh_ = true;
-        } else if (x < 350) {
+        } else if (x < W * 33 / 100) {
             query_text_.clear();
             raw_pinyin_.clear();
             update_pinyin();
             dirty_ = true; fast_kb_refresh_ = true;
-        } else if (x < 680) {
+        } else if (x < W * 63 / 100) {
             if (chinese_mode_ && !candidates_.empty()) {
                 query_text_ += candidates_[0];
                 raw_pinyin_.clear();
@@ -166,7 +166,7 @@ void SearchView::handle_keyboard_tap(int x, int y) {
                 query_text_.push_back(' ');
             }
             dirty_ = true; fast_kb_refresh_ = true;
-        } else if (x < 850) {
+        } else if (x < W * 79 / 100) {
             kb_visible_ = false;
             dirty_ = true; fast_kb_refresh_ = false;
         } else {
@@ -178,7 +178,10 @@ void SearchView::handle_keyboard_tap(int x, int y) {
 SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_book) {
     if (ev.type == EventType::Quit) return SearchAction::Quit;
 
-    int per_page = kb_visible_ ? 3 : 7;
+    const int W = view_w_;
+    const int H = view_h_;
+    const int kb_top = H - 688;
+    int per_page = kb_visible_ ? std::max(2, (kb_top - 130) / 170) : std::max(4, (H - 240) / 170);
     int max_pages = std::max(1, static_cast<int>((results_.size() + per_page - 1) / per_page));
 
     if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
@@ -199,30 +202,29 @@ SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_b
         // Top search bar (y < 116)
         if (ev.y < 116) {
             if (ev.x < 196) return SearchAction::BackToShelf;
-            if (ev.x > 880) { run_search(); return SearchAction::None; }
-            // Tap search box -> bring up keyboard
+            if (ev.x > W - 192) { run_search(); return SearchAction::None; }
             if (!kb_visible_) { kb_visible_ = true; dirty_ = true; fast_kb_refresh_ = false; }
             return SearchAction::None;
         }
 
         // Keyboard area when visible
-        if (kb_visible_ && ev.y >= 760) {
+        if (kb_visible_ && ev.y >= kb_top) {
             handle_keyboard_tap(ev.x, ev.y);
             return SearchAction::None;
         }
 
         // Bottom pager when keyboard hidden
-        if (!kb_visible_ && ev.y > 1330) {
-            if (ev.x < 360 && result_page_ > 0) { --result_page_; dirty_ = true; fast_kb_refresh_ = false; }
-            else if (ev.x > 710 && result_page_ + 1 < max_pages) { ++result_page_; dirty_ = true; fast_kb_refresh_ = false; }
-            else if (ev.x >= 360 && ev.x <= 710) { kb_visible_ = true; dirty_ = true; fast_kb_refresh_ = false; }
+        if (!kb_visible_ && ev.y > H - 118) {
+            if (ev.x < W / 3 && result_page_ > 0) { --result_page_; dirty_ = true; fast_kb_refresh_ = false; }
+            else if (ev.x > (W * 2) / 3 && result_page_ + 1 < max_pages) { ++result_page_; dirty_ = true; fast_kb_refresh_ = false; }
+            else if (ev.x >= W / 3 && ev.x <= (W * 2) / 3) { kb_visible_ = true; dirty_ = true; fast_kb_refresh_ = false; }
             return SearchAction::None;
         }
 
         // Empty state -> hot search chips (y: 204..420, 2 rows x 108px)
         if (results_.empty() && ev.y >= 200 && ev.y < 430) {
             int row = (ev.y - 200) / 108;
-            int col = std::clamp((ev.x - 48) * 3 / (1072 - 96), 0, 2);
+            int col = std::clamp((ev.x - 48) * 3 / (W - 96), 0, 2);
             size_t idx = static_cast<size_t>(row * 3 + col);
             if (idx < kHotKeywords.size()) {
                 query_text_ = kHotKeywords[idx];
@@ -241,7 +243,7 @@ SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_b
                 if (idx < results_.size()) {
                     auto& sr = results_[idx];
                     // Right side button: [+ 书架]
-                    if (ev.x > 800) {
+                    if (ev.x > W - 260) {
                         if (!sr.on_shelf) {
                             std::string err;
                             if (api_.add_to_shelf(sr.book.book_id, &err)) {
@@ -255,7 +257,6 @@ SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_b
                         }
                         return SearchAction::None;
                     }
-                    // Left/center of row: open directly to read!
                     selected_book = sr.book;
                     return SearchAction::OpenBook;
                 }
@@ -271,25 +272,31 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
 
     const int W = canvas.width();
     const int H = canvas.height();
+    view_w_ = W;
+    view_h_ = H;
+    const int kb_top = H - 688;
     canvas.clear(255);
 
-    // Top search bar (official E-Ink style, bold pure-black 300PPI sizes)
+    // Top search bar (responsive width)
     font_.draw_text(canvas, 40, 74, "‹ 书架", 36, 0);
-    canvas.stroke_rect(200, 22, 668, 72, 2, 0);
+    int btn_w = 146;
+    int btn_x = W - 40 - btn_w;
+    int box_w = btn_x - 200 - 18;
+    canvas.stroke_rect(200, 22, box_w, 72, 2, 0);
     std::string display_q = query_text_;
     if (!raw_pinyin_.empty()) display_q += (display_q.empty() ? "" : " ") + raw_pinyin_;
     if (display_q.empty()) {
-        font_.draw_text(canvas, 220, 70, "输入书名或作者（全拼/简拼）", 30, 95);
+        font_.draw_text_clipped(canvas, 220, 70, box_w - 40, "输入书名或作者（全拼/简拼）", 30, 95);
     } else {
-        font_.draw_text_clipped(canvas, 220, 72, 628, display_q + "|", 34, 0);
+        font_.draw_text_clipped(canvas, 220, 72, box_w - 40, display_q + "|", 34, 0);
     }
 
-    canvas.fill_rect(886, 22, 146, 72, 0);
+    canvas.fill_rect(btn_x, 22, btn_w, 72, 0);
     int sw = font_.measure_width("搜索", 34);
-    font_.draw_text(canvas, 886 + (146 - sw) / 2, 72, "搜索", 34, 255);
+    font_.draw_text(canvas, btn_x + (btn_w - sw) / 2, 72, "搜索", 34, 255);
     canvas.fill_rect(0, 114, W, 3, 0);
 
-    int per_page = kb_visible_ ? 3 : 7;
+    int per_page = kb_visible_ ? std::max(2, (kb_top - 130) / 170) : std::max(4, (H - 240) / 170);
     if (results_.empty()) {
         font_.draw_text(canvas, 48, 178, "热门搜索", 32, 30);
         int chip_w = (W - 96 - 40) / 3;
@@ -334,7 +341,7 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
             canvas.draw_hline(48, top + 166, W - 96, 200);
         }
         if (!status_msg_.empty()) {
-            int ty = kb_visible_ ? 700 : (H - 166);
+            int ty = kb_visible_ ? (kb_top - 60) : (H - 166);
             canvas.fill_rect(48, ty, W - 96, 48, 232);
             canvas.stroke_rect(48, ty, W - 96, 48, 2, 0);
             font_.draw_text_clipped(canvas, 68, ty + 35, W - 136, status_msg_, 26, 0);
@@ -364,7 +371,7 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
 void SearchView::render_keyboard(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = 760;
+    const int top = H - 688;
 
     canvas.fill_rect(0, top, W, H - top, 240);
     canvas.fill_rect(0, top, W, 3, 0);
@@ -376,7 +383,7 @@ void SearchView::render_keyboard(Canvas& canvas) {
     font_.draw_text_clipped(canvas, 28, top + 45, W - 56, seg, 30, 15);
     canvas.draw_hline(0, top + 63, W, 140);
 
-    // Candidate bar (y: 824..920, 4 large crisp candidates per page)
+    // Candidate bar (top + 64 .. top + 160, 4 large crisp candidates per page)
     canvas.fill_rect(0, top + 64, W, 96, 255);
     font_.draw_text(canvas, 32, top + 128, "‹", 44, cand_offset_ > 0 ? 0 : 180);
     font_.draw_text(canvas, W - 58, top + 128, "›", 44,
@@ -413,26 +420,37 @@ void SearchView::render_keyboard(Canvas& canvas) {
     // Row 0: 10 large 44px letter keys
     int kw0 = (W - 32 - 9 * 8) / 10;
     for (int i = 0; i < 10; ++i) {
-        draw_key(16 + i * (kw0 + 8), 934, kw0, 114, kRow0[i], 44);
+        draw_key(16 + i * (kw0 + 8), top + 174, kw0, 114, kRow0[i], 44);
     }
     // Row 1: 9 large 44px letter keys
     int kw1 = (W - 112 - 8 * 8) / 9;
     for (int i = 0; i < 9; ++i) {
-        draw_key(56 + i * (kw1 + 8), 1062, kw1, 114, kRow1[i], 44);
+        draw_key(56 + i * (kw1 + 8), top + 302, kw1, 114, kRow1[i], 44);
     }
     // Row 2: 7 letters (44px) + Backspace (34px)
     int kw2 = (W - 48 - 7 * 8) / 8;
     for (int i = 0; i < 8; ++i) {
-        draw_key(24 + i * (kw2 + 8), 1190, kw2, 114, i == 7 ? "退格" : kRow2[i],
+        draw_key(24 + i * (kw2 + 8), top + 430, kw2, 114, i == 7 ? "退格" : kRow2[i],
                  i == 7 ? 34 : 44, false, i == 7);
     }
 
-    // Bottom row: [中/英] [清空] [空格] [收起] [搜索] (36px pure black)
-    draw_key(16,  1318, 166, 114, chinese_mode_ ? "中/英" : "英/中", 36, false, true);
-    draw_key(192, 1318, 150, 114, "清空", 36, false, true);
-    draw_key(352, 1318, 320, 114, "空格", 36, false, false);
-    draw_key(682, 1318, 158, 114, "收起", 36, false, true);
-    draw_key(850, 1318, 206, 114, "搜索", 36, true,  false);
+    // Bottom row: proportional to W -> [中/英] [清空] [空格] [收起] [搜索]
+    int by = top + 558;
+    int b0 = W * 16 / 100;
+    int b1 = W * 14 / 100;
+    int b2 = W * 30 / 100;
+    int b3 = W * 15 / 100;
+    int x0 = 16;
+    int x1 = x0 + b0 + 10;
+    int x2 = x1 + b1 + 10;
+    int x3 = x2 + b2 + 10;
+    int x4 = x3 + b3 + 10;
+    int b4 = W - 16 - x4;
+    draw_key(x0, by, b0, 114, chinese_mode_ ? "中/英" : "英/中", 36, false, true);
+    draw_key(x1, by, b1, 114, "清空", 36, false, true);
+    draw_key(x2, by, b2, 114, "空格", 36, false, false);
+    draw_key(x3, by, b3, 114, "收起", 36, false, true);
+    draw_key(x4, by, b4, 114, "搜索", 36, true,  false);
 }
 
 } // namespace wr

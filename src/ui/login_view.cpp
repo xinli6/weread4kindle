@@ -27,8 +27,8 @@ LoginResult LoginView::handle_event(const InputEvent& ev) {
     if (ev.type == EventType::Quit) return LoginResult::Quit;
     if (ev.type == EventType::Tap) {
         // Bottom-left: Refresh QR; Bottom-right: Quit
-        if (ev.y > 1200) {
-            if (ev.x < 536) {
+        if (ev.y > view_h_ - 240) {
+            if (ev.x < view_w_ / 2) {
                 start_new_qr();
             } else {
                 return LoginResult::Quit;
@@ -68,13 +68,15 @@ void LoginView::render(Canvas& canvas, Display& display, bool full_refresh) {
 
     const int W = canvas.width();
     const int H = canvas.height();
+    view_w_ = W;
+    view_h_ = H;
     canvas.clear(255);
 
     // Title (official E-Ink minimalist style)
     std::string title = "微信读书";
     int tw = font_.measure_width(title, 52);
     font_.draw_text(canvas, (W - tw) / 2, 170, title, 52, 0);
-    std::string sub = "墨水屏版 · Kindle Voyage";
+    std::string sub = "墨水屏版 · Kindle";
     int subw = font_.measure_width(sub, 24);
     font_.draw_text(canvas, (W - subw) / 2, 218, sub, 24, 110);
 

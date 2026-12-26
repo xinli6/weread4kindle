@@ -2,6 +2,8 @@
 #include "core/log.hpp"
 
 #ifdef TARGET_KINDLE
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -63,7 +65,7 @@ public:
         screen_w_ = screen_w;
         screen_h_ = screen_h;
 
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 16; ++i) {
             std::string path = "/dev/input/event" + std::to_string(i);
             int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
             if (fd < 0) continue;
@@ -71,15 +73,33 @@ public:
             char name[128] = {};
             ::ioctl(fd, EVIOCGNAME(sizeof(name)), name);
             std::string dev_name(name);
+            std::string low_name = dev_name;
+            for (char& c : low_name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+            // Skip Scribe Wacom/EMR stylus digitizer nodes so finger touch isn't confused with pen hover
+            if (low_name.find("wacom") != std::string::npos ||
+                low_name.find("stylus") != std::string::npos ||
+                low_name.find("digitizer") != std::string::npos ||
+                low_name.find("pen") != std::string::npos) {
+                ::close(fd);
+                continue;
+            }
 
             DeviceNode node;
             node.fd = fd;
             node.name = dev_name;
 
-            if (dev_name.find("fsr") != std::string::npos ||
-                dev_name.find("keypad") != std::string::npos ||
-                dev_name.find("gpio-keys") != std::string::npos ||
-                dev_name.find("max77696") != std::string::npos) {
+            if (low_name.find("fsr") != std::string::npos) {
+                node.is_pagepress = true;
+                has_voyage_fsr_ = true;
+            } else if (low_name.find("keypad") != std::string::npos ||
+                       low_name.find("gpio-keys") != std::string::npos ||
+                       low_name.find("mtk-kpd") != std::string::npos ||
+                       low_name.find("pmic") != std::string::npos ||
+                       low_name.find("pwr") != std::string::npos ||
+                       low_name.find("power") != std::string::npos ||
+                       low_name.find("bd718") != std::string::npos ||
+                       low_name.find("max77") != std::string::npos) {
                 node.is_pagepress = true;
             }
 
@@ -87,6 +107,14 @@ public:
             if (::ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &abs_x) == 0 &&
                 ::ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &abs_y) == 0 &&
                 abs_x.maximum > 0 && abs_y.maximum > 0) {
+                node.is_touch = true;
+                node.min_x = abs_x.minimum;
+                node.max_x = abs_x.maximum;
+                node.min_y = abs_y.minimum;
+                node.max_y = abs_y.maximum;
+            } else if (::ioctl(fd, EVIOCGABS(ABS_X), &abs_x) == 0 &&
+                       ::ioctl(fd, EVIOCGABS(ABS_Y), &abs_y) == 0 &&
+                       abs_x.maximum > 0 && abs_y.maximum > 0) {
                 node.is_touch = true;
                 node.min_x = abs_x.minimum;
                 node.max_x = abs_x.maximum;
@@ -203,11 +231,11 @@ private:
 
     InputEvent finish_touch() {
         if (!touch_started_) return {};
-        if (is_voyage_cold_spot(cur_x_, cur_y_)) return {};
+        if (has_voyage_fsr_ && is_voyage_cold_spot(cur_x_, cur_y_)) return {};
         int dx = cur_x_ - start_x_;
         int dy = cur_y_ - start_y_;
-        constexpr int SWIPE_THRESHOLD = 90;
-        if (std::abs(dx) > SWIPE_THRESHOLD || std::abs(dy) > SWIPE_THRESHOLD) {
+        int swipe_threshold = std::max(70, screen_w_ / 12);
+        if (std::abs(dx) > swipe_threshold || std::abs(dy) > swipe_threshold) {
             if (std::abs(dx) >= std::abs(dy)) {
                 return {dx < 0 ? EventType::SwipeLeft : EventType::SwipeRight, cur_x_, cur_y_};
             } else {
@@ -220,6 +248,7 @@ private:
     int screen_w_ = 1072;
     int screen_h_ = 1448;
     std::vector<DeviceNode> devices_;
+    bool has_voyage_fsr_ = false;
     int64_t last_key_ms_ = 0;
     int64_t last_power_ms_ = 0;
     bool touch_active_ = false;

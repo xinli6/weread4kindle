@@ -35,6 +35,8 @@ private:
     bool has_qr_ = false;
     std::string status_text_ = "正在获取登录二维码...";
     int64_t last_poll_sec_ = 0;
+    int view_w_ = 1072;
+    int view_h_ = 1448;
     bool dirty_ = true;
 };
 

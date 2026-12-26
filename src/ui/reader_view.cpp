@@ -329,8 +329,10 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
 
     // ---- 1. TOC Overlay ----
     if (panel_ == PanelMode::Toc) {
-        constexpr int kTocPerPage = 10;
-        int max_toc_pages = std::max(1, static_cast<int>((chapters_.size() + kTocPerPage - 1) / kTocPerPage));
+        const int W = display_.width();
+        const int H = display_.height();
+        int toc_per_page = std::max(8, (H - 232) / 120);
+        int max_toc_pages = std::max(1, static_cast<int>((chapters_.size() + toc_per_page - 1) / toc_per_page));
         if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
             if (toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
             return ReaderAction::None;
@@ -346,14 +348,14 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         }
         if (ev.type == EventType::Tap) {
             if (ev.y < 114) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
-            if (ev.y > 1334) {
-                if (ev.x < 400 && toc_page_ > 0) { --toc_page_; dirty_ = true; }
-                else if (ev.x > 670 && toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
+            if (ev.y > H - 114) {
+                if (ev.x < W / 3 && toc_page_ > 0) { --toc_page_; dirty_ = true; }
+                else if (ev.x > (W * 2) / 3 && toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
                 return ReaderAction::None;
             }
             int row = (ev.y - 122) / 120;
-            if (row >= 0 && row < kTocPerPage) {
-                int idx = toc_page_ * kTocPerPage + row;
+            if (row >= 0 && row < toc_per_page) {
+                int idx = toc_page_ * toc_per_page + row;
                 if (idx < static_cast<int>(chapters_.size())) {
                     panel_ = PanelMode::None;
                     load_chapter(idx, false);
@@ -365,8 +367,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 2. Half-screen Font Picker (y: 780..1448, top half previews live text!) ----
+    // ---- 2. Half-screen Font Picker (anchored at H - 668, top half previews live text!) ----
     if (panel_ == PanelMode::FontPicker) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int top = H - 668;
         constexpr int kFontsPerPage = 5;
         int max_pages = std::max(1, static_cast<int>((fonts_.size() + kFontsPerPage - 1) / kFontsPerPage));
         if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
@@ -383,26 +388,22 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return ReaderAction::None;
         }
         if (ev.type == EventType::Tap) {
-            // Tap top preview area -> close panel
-            if (ev.y < 780) {
+            if (ev.y < top) {
                 panel_ = PanelMode::None;
                 dirty_ = true;
                 return ReaderAction::None;
             }
-            // Panel header (780..866): left = back to Aa Typography
-            if (ev.y < 866) {
+            if (ev.y < top + 86) {
                 if (ev.x < 300) { panel_ = PanelMode::Typography; dirty_ = true; }
-                else if (ev.x > 820) { panel_ = PanelMode::None; dirty_ = true; }
+                else if (ev.x > W - 240) { panel_ = PanelMode::None; dirty_ = true; }
                 return ReaderAction::None;
             }
-            // Bottom pager (1366..1448)
-            if (ev.y > 1366) {
-                if (ev.x < 400 && font_page_ > 0) { --font_page_; dirty_ = true; }
-                else if (ev.x > 670 && font_page_ + 1 < max_pages) { ++font_page_; dirty_ = true; }
+            if (ev.y > H - 82) {
+                if (ev.x < W / 3 && font_page_ > 0) { --font_page_; dirty_ = true; }
+                else if (ev.x > (W * 2) / 3 && font_page_ + 1 < max_pages) { ++font_page_; dirty_ = true; }
                 return ReaderAction::None;
             }
-            // Font rows (866..1366, 100px each)
-            int row = (ev.y - 866) / 100;
+            int row = (ev.y - (top + 86)) / 100;
             if (row >= 0 && row < kFontsPerPage) {
                 int idx = font_page_ * kFontsPerPage + row;
                 if (idx < static_cast<int>(fonts_.size())) {
@@ -412,7 +413,6 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                         cfg_.save();
                         font_.reload(cfg_.font_path);
                         repaginate_current();
-                        // Stay open so user sees live preview in top half!
                         dirty_ = true;
                     } else {
                         pending_font_download_idx_ = idx;
@@ -424,37 +424,34 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 3. Half-screen "Aa" Typography Panel (y: 940..1448) ----
+    // ---- 3. Half-screen "Aa" Typography Panel (anchored at H - 508) ----
     if (panel_ == PanelMode::Typography) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int top = H - 508;
         if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
         if (ev.type == EventType::Tap) {
-            if (ev.y < 940) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
-            // Row 1 (970..1075): Font size [ A- ]  [ A+ ]
-            if (ev.y >= 965 && ev.y < 1080) {
-                if (ev.x >= 200 && ev.x < 560 && cfg_.font_size > 22) {
+            if (ev.y < top) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
+            int pill_w = (W - 256 - 140) / 2;
+            if (ev.y >= top + 25 && ev.y < top + 140) {
+                if (ev.x >= 200 && ev.x < 200 + pill_w + 40 && cfg_.font_size > 22) {
                     cfg_.font_size -= 2; cfg_.save(); repaginate_current(); dirty_ = true;
-                } else if (ev.x >= 640 && cfg_.font_size < 54) {
+                } else if (ev.x >= 200 + pill_w + 100 && cfg_.font_size < 64) {
                     cfg_.font_size += 2; cfg_.save(); repaginate_current(); dirty_ = true;
                 }
-            }
-            // Row 2 (1080..1195): Line spacing [紧凑 1.35] [适中 1.55] [宽松 1.85]
-            else if (ev.y >= 1080 && ev.y < 1195 && ev.x >= 200) {
-                int seg = (ev.x - 200) * 3 / (display_.width() - 260);
+            } else if (ev.y >= top + 140 && ev.y < top + 255 && ev.x >= 200) {
+                int seg = (ev.x - 200) * 3 / (W - 260);
                 if (seg == 0) cfg_.line_spacing = 1.35f;
                 else if (seg == 1) cfg_.line_spacing = 1.55f;
                 else cfg_.line_spacing = 1.85f;
                 cfg_.save(); repaginate_current(); dirty_ = true;
-            }
-            // Row 3 (1195..1310): Margin [窄 40] [适中 58] [宽 88]
-            else if (ev.y >= 1195 && ev.y < 1310 && ev.x >= 200) {
-                int seg = (ev.x - 200) * 3 / (display_.width() - 260);
+            } else if (ev.y >= top + 255 && ev.y < top + 370 && ev.x >= 200) {
+                int seg = (ev.x - 200) * 3 / (W - 260);
                 if (seg == 0) cfg_.margin_x = 40;
                 else if (seg == 1) cfg_.margin_x = 58;
                 else cfg_.margin_x = 88;
                 cfg_.save(); repaginate_current(); dirty_ = true;
-            }
-            // Row 4 (1310..1448): Font entry -> open half-screen FontPicker!
-            else if (ev.y >= 1310) {
+            } else if (ev.y >= top + 370) {
                 if (fonts_.empty()) fonts_ = api_.list_fonts();
                 font_page_ = 0;
                 panel_ = PanelMode::FontPicker;
@@ -464,17 +461,20 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 4. Half-screen Brightness Panel (y: 1180..1448) ----
+    // ---- 4. Half-screen Brightness Panel (anchored at H - 268) ----
     if (panel_ == PanelMode::Brightness) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int top = H - 268;
         if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
         if (ev.type == EventType::Tap) {
-            if (ev.y < 1180) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
+            if (ev.y < top) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
             int fl = display_.get_frontlight();
             if (fl >= 0) {
                 if (ev.x < 220) display_.set_frontlight(fl - 2);
-                else if (ev.x > display_.width() - 220) display_.set_frontlight(fl + 2);
+                else if (ev.x > W - 220) display_.set_frontlight(fl + 2);
                 else {
-                    int lvl = (ev.x - 220) * 24 / (display_.width() - 440);
+                    int lvl = (ev.x - 220) * 24 / (W - 440);
                     display_.set_frontlight(std::clamp(lvl, 0, 24));
                 }
                 dirty_ = true;
@@ -483,38 +483,38 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 5. Main Menu (Top bar y:0..110 + Bottom bar y:1200..1448) ----
+    // ---- 5. Main Menu (Top bar y:0..110 + Bottom bar anchored at H - 248) ----
     if (panel_ == PanelMode::MainMenu) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int top = H - 248;
         if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
         if (ev.type == EventType::Tap) {
-            // Top bar
             if (ev.y < 110) {
                 if (ev.x < 240) { close_book(); return ReaderAction::BackToShelf; }
-                if (ev.x >= 720 && ev.x < 900) { start_background_download(); }
-                else if (ev.x >= 900) { update_sync_position(); sync_.sync_now(now); dirty_ = true; }
+                if (ev.x >= W - 352 && ev.x < W - 172) { start_background_download(); }
+                else if (ev.x >= W - 172) { update_sync_position(); sync_.sync_now(now); dirty_ = true; }
                 return ReaderAction::None;
             }
-            // Tap middle text area -> dismiss menu
-            if (ev.y < 1200) {
+            if (ev.y < top) {
                 panel_ = PanelMode::None;
                 dirty_ = true;
                 return ReaderAction::None;
             }
-            // Chapter step row (1200..1315): < 上一章 | 下一章 >
-            if (ev.y < 1315) {
+            if (ev.y < top + 115) {
                 if (ev.x < 240 && cur_chapter_pos_ > 0) {
                     load_chapter(cur_chapter_pos_ - 1, false);
                     update_sync_position();
-                } else if (ev.x > display_.width() - 240 && cur_chapter_pos_ + 1 < static_cast<int>(chapters_.size())) {
+                } else if (ev.x > W - 240 && cur_chapter_pos_ + 1 < static_cast<int>(chapters_.size())) {
                     load_chapter(cur_chapter_pos_ + 1, false);
                     update_sync_position();
                     sync_.sync_now(now);
                 }
                 return ReaderAction::None;
             }
-            // Bottom 4 official tabs (1315..1448): [目录] [亮度] [Aa 排版] [刷新]
-            int col = ev.x * 4 / display_.width();
-            if (col == 0) { panel_ = PanelMode::Toc; toc_page_ = cur_chapter_pos_ / 10; dirty_ = true; }
+            int col = ev.x * 4 / W;
+            int toc_per_page = std::max(8, (H - 232) / 120);
+            if (col == 0) { panel_ = PanelMode::Toc; toc_page_ = cur_chapter_pos_ / toc_per_page; dirty_ = true; }
             else if (col == 1) { panel_ = PanelMode::Brightness; dirty_ = true; }
             else if (col == 2) { panel_ = PanelMode::Typography; dirty_ = true; }
             else if (col == 3) { panel_ = PanelMode::None; turns_since_full_ = cfg_.full_refresh_every; dirty_ = true; }
@@ -738,19 +738,21 @@ void ReaderView::render_top_bar(Canvas& canvas) {
     } else {
         dl_txt = "下载整本";
     }
-    canvas.stroke_rect(726, 28, 156, 54, 2, 60);
+    int dl_x = W - 346;
+    canvas.stroke_rect(dl_x, 28, 156, 54, 2, 60);
     int dw = font_.measure_width(dl_txt, 24);
-    font_.draw_text(canvas, 726 + (156 - dw) / 2, 64, dl_txt, 24, 0);
+    font_.draw_text(canvas, dl_x + (156 - dw) / 2, 64, dl_txt, 24, 0);
 
-    canvas.stroke_rect(900, 28, 126, 54, 2, 60);
+    int sync_x = W - 172;
+    canvas.stroke_rect(sync_x, 28, 126, 54, 2, 60);
     int sw = font_.measure_width("同步", 24);
-    font_.draw_text(canvas, 900 + (126 - sw) / 2, 64, "同步", 24, 0);
+    font_.draw_text(canvas, sync_x + (126 - sw) / 2, 64, "同步", 24, 0);
 }
 
 void ReaderView::render_main_menu(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = 1200;
+    const int top = H - 248;
 
     canvas.fill_rect(0, top, W, H - top, 255);
     canvas.fill_rect(0, top, W, 2, 0);
@@ -786,7 +788,7 @@ void ReaderView::render_main_menu(Canvas& canvas) {
 void ReaderView::render_typography_panel(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = 940;
+    const int top = H - 508;
 
     canvas.fill_rect(0, top, W, H - top, 255);
     canvas.fill_rect(0, top, W, 2, 0);
@@ -805,11 +807,12 @@ void ReaderView::render_typography_panel(Canvas& canvas) {
 
     // Row 1: Font size
     font_.draw_text(canvas, 56, top + 84, "字号", 30, 0);
-    draw_pill(200, top + 40, 320, 68, "A-", false);
+    int pill_w = (W - 256 - 140) / 2;
+    draw_pill(200, top + 40, pill_w, 68, "A-", false);
     std::string sz_str = std::to_string(cfg_.font_size);
     int szw = font_.measure_width(sz_str, 30);
-    font_.draw_text(canvas, 520 + (140 - szw) / 2, top + 84, sz_str, 30, 0);
-    draw_pill(660, top + 40, 356, 68, "A+", false);
+    font_.draw_text(canvas, 200 + pill_w + (140 - szw) / 2, top + 84, sz_str, 30, 0);
+    draw_pill(200 + pill_w + 140, top + 40, pill_w, 68, "A+", false);
 
     // Row 2: Line spacing
     font_.draw_text(canvas, 56, top + 196, "行距", 30, 0);
@@ -836,7 +839,7 @@ void ReaderView::render_typography_panel(Canvas& canvas) {
 void ReaderView::render_font_panel(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = 780;
+    const int top = H - 668;
     constexpr int kFontsPerPage = 5;
 
     canvas.fill_rect(0, top, W, H - top, 255);
@@ -894,7 +897,7 @@ void ReaderView::render_font_panel(Canvas& canvas) {
 void ReaderView::render_brightness_panel(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = 1180;
+    const int top = H - 268;
 
     canvas.fill_rect(0, top, W, H - top, 255);
     canvas.fill_rect(0, top, W, 2, 0);
@@ -922,15 +925,15 @@ void ReaderView::render_brightness_panel(Canvas& canvas) {
 void ReaderView::render_toc_overlay(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    constexpr int kTocPerPage = 10;
+    int toc_per_page = std::max(8, (H - 232) / 120);
 
     font_.draw_text(canvas, 56, 78, "目录", 44, 0);
     int cw = font_.measure_width("关闭", 34);
     font_.draw_text(canvas, W - 56 - cw, 76, "关闭", 34, 0);
     canvas.fill_rect(0, 112, W, 3, 0);
 
-    size_t start = static_cast<size_t>(toc_page_ * kTocPerPage);
-    size_t end = std::min(chapters_.size(), start + kTocPerPage);
+    size_t start = static_cast<size_t>(toc_page_ * toc_per_page);
+    size_t end = std::min(chapters_.size(), start + toc_per_page);
     for (size_t i = start; i < end; ++i) {
         int row = static_cast<int>(i - start);
         int top = 122 + row * 120;
@@ -950,7 +953,7 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     }
 
     canvas.draw_hline(0, H - 110, W, 140);
-    int max_pages = std::max(1, static_cast<int>((chapters_.size() + kTocPerPage - 1) / kTocPerPage));
+    int max_pages = std::max(1, static_cast<int>((chapters_.size() + toc_per_page - 1) / toc_per_page));
     std::string pinfo = std::to_string(toc_page_ + 1) + " / " + std::to_string(max_pages);
     int pw = font_.measure_width(pinfo, 32);
     font_.draw_text(canvas, (W - pw) / 2, H - 42, pinfo, 32, 0);
