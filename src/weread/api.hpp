@@ -29,6 +29,7 @@ struct ChapterInfo {
     std::string title;
     int level = 1;
     int word_count = 0;
+    std::string review_id;   // Non-empty for WeChat Official Account (MP_WXS_*) articles
 };
 
 struct BookProgress {
@@ -64,27 +65,34 @@ struct UserProfile {
     std::string avatar_url;
     std::string location;
     std::string medal_title;
+    bool is_paying_member = false;
+    bool is_trial_member = false;
+    int member_remain_days = 0;
+    std::string member_label; // e.g. "付费会员 · 剩30天", "体验卡 · 剩7天", "非会员"
 };
 
 class WeReadApi {
 public:
     WeReadApi(HttpClient& http, const AppConfig& cfg);
 
-    bool fetch_bookshelf(std::vector<BookItem>& out, std::string* err = nullptr);
+    bool fetch_bookshelf(std::vector<BookItem>& out, std::string* err = nullptr, bool prefer_cache = false);
     bool fetch_chapters(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err = nullptr);
     bool fetch_chapter_content(const std::string& book_id, int chapter_uid, const std::string& format,
-                               std::string& out_html, std::string* err = nullptr);
+                               std::string& out_html, std::string* err = nullptr,
+                               bool force_refresh = false, const std::string& review_id = "");
     bool fetch_book_progress(const std::string& book_id, BookProgress& out, std::string* err = nullptr);
 
     // Download & cache an illustration image locally; returns local file path on success.
     bool fetch_image(const std::string& book_id, const std::string& image_url, std::string& out_local_path);
+    // Fast non-blocking check for locally cached illustration image (returns empty string if not on disk).
+    std::string cached_image_path(const std::string& book_id, const std::string& image_url) const;
     // Download & cache a book cover locally (hd=true fetches highest-res t9_/t8_/t7_ variant for lock screen).
     bool fetch_cover(const std::string& book_id, const std::string& cover_url, std::string& out_local_path,
                      bool hd = false);
     // Fast non-blocking check for locally cached cover (returns empty string if not on disk).
     std::string cached_cover_path(const std::string& book_id, bool hd = false) const;
 
-    bool is_chapter_cached(const std::string& book_id, int chapter_uid) const;
+    bool is_chapter_cached(const std::string& book_id, int chapter_uid, const std::string& review_id = "") const;
     int count_cached_chapters(const std::string& book_id, const std::vector<ChapterInfo>& chapters) const;
     // Fast check whether a book has been fully downloaded for offline reading.
     bool is_book_offline(const std::string& book_id) const;
@@ -93,7 +101,7 @@ public:
     // Callback returns false to cancel. Returns number of chapters now cached.
     using DownloadProgressCb = std::function<bool(int done, int total, const std::string& cur_title)>;
     int download_full_book(const BookItem& book, const std::vector<ChapterInfo>& chapters,
-                           const DownloadProgressCb& cb = nullptr);
+                           const DownloadProgressCb& cb = nullptr, bool force_refresh = false);
 
     // List all available fonts (local /mnt/us/fonts + downloaded + 28 official WeRead fonts)
     std::vector<FontItem> list_fonts();
@@ -103,7 +111,8 @@ public:
                                 const HttpClient::ProgressCb& progress_cb = nullptr,
                                 std::string* err = nullptr);
 
-    // Search WeRead bookstore and add books to user's bookshelf
+    // Search WeRead bookstore, fetch real hot search terms, and add books to user's bookshelf
+    bool fetch_hot_search(std::vector<std::string>& out, std::string* err = nullptr);
     bool search_books(const std::string& keyword, std::vector<SearchBookResult>& out, std::string* err = nullptr);
     bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
 
@@ -111,8 +120,17 @@ public:
     bool fetch_user_profile(UserProfile& out, std::string* err = nullptr);
     bool fetch_avatar(const std::string& user_vid, const std::string& avatar_url, std::string& out_local_path);
 
+    // Cache management
+    void clear_runtime_cache();
+    int clear_book_cache(const std::string& book_id);
+    int clear_all_book_cache();
+    int64_t get_cache_size_bytes() const;
+
 private:
-    std::string chapter_cache_path(const std::string& book_id, int chapter_uid) const;
+    std::string chapter_cache_path(const std::string& book_id, int chapter_uid, const std::string& review_id = "") const;
+    bool fetch_mp_articles(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err);
+    bool fetch_mp_article_content(const std::string& book_id, const std::string& review_id,
+                                  std::string& out_html, std::string* err, bool force_refresh);
     std::string chapters_meta_path(const std::string& book_id) const;
     std::string image_cache_path(const std::string& book_id, const std::string& url) const;
     std::string ensure_psvts(const std::string& book_id);

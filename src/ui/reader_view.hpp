@@ -8,6 +8,7 @@
 #include "weread/api.hpp"
 #include "weread/sync.hpp"
 #include <atomic>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,11 +46,11 @@ private:
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
 
-    bool load_chapter(int chapter_list_idx, bool jump_to_end, int target_offset = 0);
+    bool load_chapter(int chapter_list_idx, bool jump_to_end, int target_offset = 0, bool force_refresh = false);
     void repaginate_current();
     void update_sync_position();
     void prefetch_next_chapter();
-    void start_background_download();
+    void start_background_download(bool force_refresh = false);
     void stop_background_download();
     void run_font_download(Canvas& canvas, int font_idx);
     std::string current_font_display_name() const;
@@ -61,6 +62,13 @@ private:
     void render_brightness_panel(Canvas& canvas);
     void render_toc_overlay(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
+
+    // Hierarchical TOC helpers
+    int toc_min_level() const;
+    bool toc_has_hierarchy() const;
+    bool toc_group_has_children(int idx) const;
+    std::vector<int> build_visible_toc() const;
+    void jump_toc_to_current();
 
     WeReadApi& api_;
     SyncService& sync_;
@@ -78,11 +86,19 @@ private:
 
     PanelMode panel_ = PanelMode::None;
     std::string viewer_img_url_;
+    std::vector<std::string> viewer_img_urls_;
+    int viewer_img_idx_ = 0;
     int viewer_rotation_ = 0;
+    bool viewer_high_contrast_ = false;
+    bool viewer_fit_width_ = false;
+    int viewer_scroll_y_ = 0;
+    int viewer_img_total_h_ = 0;
     int pending_font_download_idx_ = -1;
     std::vector<FontItem> fonts_;
     int font_page_ = 0;
     int toc_page_ = 0;
+    bool toc_top_only_ = false;
+    std::set<int> toc_collapsed_groups_;
     int turns_since_full_ = 0;
     bool dirty_ = true;
     bool footer_dirty_ = false;

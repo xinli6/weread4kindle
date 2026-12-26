@@ -321,7 +321,7 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
                     }
 
                     if (tlow == "/p" || tlow == "p" || tlow == "br" ||
-                        tlow == "/div" || tlow == "/h1" || tlow == "/h2" || tlow == "/h3" ||
+                        tlow == "/div" || tlow == "/section" || tlow == "/h1" || tlow == "/h2" || tlow == "/h3" ||
                         tlow == "/h4" || tlow == "/li" || tlow == "/blockquote") {
                         flush_para();
                         if (tlow == "/h1" || tlow == "/h2" || tlow == "/h3" || tlow == "/h4") {
@@ -384,26 +384,31 @@ std::vector<PageLayout> Paginator::paginate_blocks(const std::string& chapter_ti
         y = m.margin_top;
     };
 
-    if (!chapter_title.empty()) {
-        auto tlines = wrap_paragraph(chapter_title, font, title_px, content_w, 0, true);
-        for (const auto& tl : tlines) {
-            if (y + title_px > max_y && (!cur_page.lines.empty() || !cur_page.images.empty())) push_page();
-            cur_page.lines.push_back({tl, m.margin_x, y + title_px, title_px, true});
-            y += title_step;
-        }
-        y += m.paragraph_gap + 12;
-    }
-
-    // Deduplicate chapter heading when the chapter's first paragraph repeats chapter_title
+    // Deduplicate chapter heading when the chapter's first paragraph repeats chapter_title.
+    // If blocks[0] is a richer superset (e.g. "第十九回 情切切..." vs "情切切..."), keep blocks[0] as the heading!
+    std::string display_title = chapter_title;
     size_t start_block = 0;
     if (!chapter_title.empty() && !blocks.empty() && blocks[0].kind == ContentBlock::Kind::Paragraph) {
         std::string norm_title = normalize_for_title_cmp(chapter_title);
         std::string norm_first = normalize_for_title_cmp(blocks[0].text);
         if (!norm_title.empty() &&
             (norm_first == norm_title ||
-             (norm_first.size() <= norm_title.size() + 18 && norm_first.find(norm_title) != std::string::npos))) {
+             (norm_first.size() <= norm_title.size() + 24 && norm_first.find(norm_title) != std::string::npos))) {
+            if (norm_first.size() > norm_title.size()) {
+                display_title = blocks[0].text;
+            }
             start_block = 1;
         }
+    }
+
+    if (!display_title.empty()) {
+        auto tlines = wrap_paragraph(display_title, font, title_px, content_w, 0, true);
+        for (const auto& tl : tlines) {
+            if (y + title_px > max_y && (!cur_page.lines.empty() || !cur_page.images.empty())) push_page();
+            cur_page.lines.push_back({tl, m.margin_x, y + title_px, title_px, true});
+            y += title_step;
+        }
+        y += m.paragraph_gap + 12;
     }
 
     for (size_t bi = start_block; bi < blocks.size(); ++bi) {

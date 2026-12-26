@@ -6,7 +6,7 @@ namespace wr {
 struct AppConfig {
     std::string data_dir = "./data";
     std::string font_path;               // Empty = auto-detect Kindle/system CJK font
-    int font_size = 38;                  // px at 300PPI (bold, comfortable Kindle Voyage reading size)
+    int font_size = 42;                  // px at 300PPI (bold, comfortable Kindle reading size)
     float line_spacing = 1.55f;
     int margin_x = 58;
     int margin_top = 64;

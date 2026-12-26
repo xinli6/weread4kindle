@@ -36,9 +36,9 @@ std::vector<std::string> wrap_two_lines(const std::string& text, FontEngine& fon
 ShelfView::ShelfView(WeReadApi& api, FontEngine& font)
     : api_(api), font_(font) {}
 
-void ShelfView::enter() {
+void ShelfView::enter(bool prefer_cache) {
     page_ = 0;
-    reload();
+    reload(prefer_cache);
 }
 
 void ShelfView::resume() {
@@ -53,10 +53,10 @@ void ShelfView::clear_state() {
     dirty_ = true;
 }
 
-void ShelfView::reload() {
+void ShelfView::reload(bool prefer_cache) {
     status_msg_.clear();
     std::string err;
-    if (!api_.fetch_bookshelf(books_, &err)) {
+    if (!api_.fetch_bookshelf(books_, &err, prefer_cache)) {
         status_msg_ = err;
     }
     dirty_ = true;

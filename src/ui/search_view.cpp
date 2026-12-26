@@ -1,4 +1,5 @@
 #include "ui/search_view.hpp"
+#include "render/image.hpp"
 #include <algorithm>
 #include <array>
 
@@ -6,13 +7,13 @@ namespace wr {
 
 namespace {
 
-const std::vector<std::string> kHotKeywords = {
+const std::vector<std::string> kFallbackHotKeywords = {
     "三体", "反脆弱", "枪炮、病菌与钢铁", "置身事内", "活着", "红楼梦"
 };
 
 const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
 const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
-const char* kRow2[8]  = {"z","x","c","v","b","n","m","⌫"};
+const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
 
 } // namespace
 
@@ -28,10 +29,20 @@ void SearchView::enter() {
     results_.clear();
     result_page_ = 0;
     status_msg_.clear();
+    shift_on_ = false;
     kb_visible_ = true;
     shelf_modified_ = false;
     dirty_ = true;
     fast_kb_refresh_ = false;
+    if (!hot_loaded_) {
+        hot_loaded_ = true;
+        std::vector<std::string> live_hot;
+        if (api_.fetch_hot_search(live_hot) && !live_hot.empty()) {
+            hot_keywords_ = std::move(live_hot);
+        } else {
+            hot_keywords_ = kFallbackHotKeywords;
+        }
+    }
 }
 
 void SearchView::pop_last_utf8_char(std::string& s) {
@@ -44,7 +55,7 @@ void SearchView::pop_last_utf8_char(std::string& s) {
 void SearchView::update_pinyin() {
     cand_offset_ = 0;
     if (chinese_mode_ && !raw_pinyin_.empty()) {
-        pinyin_.query(raw_pinyin_, seg_pinyin_, candidates_, 36);
+        pinyin_.query(raw_pinyin_, seg_pinyin_, candidates_, 48);
     } else {
         seg_pinyin_.clear();
         candidates_.clear();
@@ -81,25 +92,25 @@ void SearchView::run_search() {
 void SearchView::handle_keyboard_tap(int x, int y) {
     const int W = view_w_;
     const int H = view_h_;
-    const int kKbTop = H - 688;
+    const int kKbTop = H - 628;
 
-    // 1. Candidate bar (kKbTop + 64 .. kKbTop + 162, 4 wide candidates per page)
-    if (y >= kKbTop + 64 && y < kKbTop + 162) {
+    // 1. Candidate bar (kKbTop .. kKbTop + 104, 6 numbered candidates per page)
+    if (y >= kKbTop && y < kKbTop + 104) {
         if (candidates_.empty()) return;
-        if (x < 96) {
-            cand_offset_ = std::max(0, cand_offset_ - 4);
+        if (x < 48) {
+            cand_offset_ = std::max(0, cand_offset_ - 6);
             dirty_ = true; fast_kb_refresh_ = true;
             return;
         }
-        if (x > W - 96) {
-            if (cand_offset_ + 4 < static_cast<int>(candidates_.size())) {
-                cand_offset_ += 4;
+        if (x > W - 48) {
+            if (cand_offset_ + 6 < static_cast<int>(candidates_.size())) {
+                cand_offset_ += 6;
                 dirty_ = true; fast_kb_refresh_ = true;
             }
             return;
         }
-        int slot = (x - 96) * 4 / (W - 192);
-        int idx = cand_offset_ + std::clamp(slot, 0, 3);
+        int slot = (x - 48) * 6 / std::max(1, W - 96);
+        int idx = cand_offset_ + std::clamp(slot, 0, 5);
         if (idx < static_cast<int>(candidates_.size())) {
             query_text_ += candidates_[static_cast<size_t>(idx)];
             raw_pinyin_.clear();
@@ -110,24 +121,42 @@ void SearchView::handle_keyboard_tap(int x, int y) {
         return;
     }
 
-    // 2. QWERTY rows (kKbTop + 168 .. kKbTop + 554, 3 rows x 128px)
-    if (y >= kKbTop + 168 && y < kKbTop + 554) {
-        int row = (y - (kKbTop + 168)) / 128;
+    // 2. QWERTY rows (kKbTop + 108 .. kKbTop + 494, 3 rows x 128px)
+    if (y >= kKbTop + 108 && y < kKbTop + 494) {
+        auto push_letter = [&](char c) {
+            if (chinese_mode_) {
+                raw_pinyin_.push_back(c);
+                update_pinyin();
+            } else {
+                if (shift_on_ && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                query_text_.push_back(c);
+            }
+        };
+        int row = (y - (kKbTop + 108)) / 128;
         if (row == 0) {
             int col = std::clamp((x - 16) * 10 / (W - 32), 0, 9);
-            char c = kRow0[col][0];
-            if (chinese_mode_) { raw_pinyin_.push_back(c); update_pinyin(); }
-            else { query_text_.push_back(c); }
+            push_letter(kRow0[col][0]);
             dirty_ = true; fast_kb_refresh_ = true;
         } else if (row == 1) {
             int col = std::clamp((x - 56) * 9 / (W - 112), 0, 8);
-            char c = kRow1[col][0];
-            if (chinese_mode_) { raw_pinyin_.push_back(c); update_pinyin(); }
-            else { query_text_.push_back(c); }
+            push_letter(kRow1[col][0]);
             dirty_ = true; fast_kb_refresh_ = true;
         } else if (row == 2) {
-            int col = std::clamp((x - 24) * 8 / (W - 48), 0, 7);
-            if (col == 7) {
+            // Row 2: [大写] + 7 letters (z..m) + [退格]
+            int side_w = (W - 32 - 8 * 8) * 14 / 100;
+            int left_end = 16 + side_w + 4;
+            int right_start = W - 16 - side_w - 4;
+            if (x < left_end) {
+                // Shift / 大写 key: if in Chinese mode, switch directly to English uppercase
+                if (chinese_mode_) {
+                    if (!raw_pinyin_.empty()) { query_text_ += raw_pinyin_; raw_pinyin_.clear(); }
+                    chinese_mode_ = false;
+                    shift_on_ = true;
+                    update_pinyin();
+                } else {
+                    shift_on_ = !shift_on_;
+                }
+            } else if (x >= right_start) {
                 // Backspace
                 if (!raw_pinyin_.empty()) {
                     raw_pinyin_.pop_back();
@@ -136,20 +165,21 @@ void SearchView::handle_keyboard_tap(int x, int y) {
                     pop_last_utf8_char(query_text_);
                 }
             } else {
-                char c = kRow2[col][0];
-                if (chinese_mode_) { raw_pinyin_.push_back(c); update_pinyin(); }
-                else { query_text_.push_back(c); }
+                int mid_w = std::max(1, right_start - left_end);
+                int col = std::clamp((x - left_end) * 7 / mid_w, 0, 6);
+                push_letter(kRow2[col][0]);
             }
             dirty_ = true; fast_kb_refresh_ = true;
         }
         return;
     }
 
-    // 3. Bottom action row (kKbTop + 554 .. H): [中/英] [清空] [空格] [收起] [搜索]
-    if (y >= kKbTop + 554) {
+    // 3. Bottom action row (kKbTop + 494 .. H): [中/英] [清空] [空格] [收起] [搜索]
+    if (y >= kKbTop + 494) {
         if (x < W * 18 / 100) {
             if (!raw_pinyin_.empty()) { query_text_ += raw_pinyin_; raw_pinyin_.clear(); }
             chinese_mode_ = !chinese_mode_;
+            if (chinese_mode_) shift_on_ = false;
             update_pinyin();
             dirty_ = true; fast_kb_refresh_ = true;
         } else if (x < W * 33 / 100) {
@@ -180,7 +210,7 @@ SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_b
 
     const int W = view_w_;
     const int H = view_h_;
-    const int kb_top = H - 688;
+    const int kb_top = H - 628;
     int per_page = kb_visible_ ? std::max(2, (kb_top - 130) / 170) : std::max(4, (H - 240) / 170);
     int max_pages = std::max(1, static_cast<int>((results_.size() + per_page - 1) / per_page));
 
@@ -226,8 +256,8 @@ SearchAction SearchView::handle_event(const InputEvent& ev, BookItem& selected_b
             int row = (ev.y - 200) / 108;
             int col = std::clamp((ev.x - 48) * 3 / (W - 96), 0, 2);
             size_t idx = static_cast<size_t>(row * 3 + col);
-            if (idx < kHotKeywords.size()) {
-                query_text_ = kHotKeywords[idx];
+            if (idx < hot_keywords_.size()) {
+                query_text_ = hot_keywords_[idx];
                 raw_pinyin_.clear();
                 update_pinyin();
                 run_search();
@@ -274,7 +304,7 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
     const int H = canvas.height();
     view_w_ = W;
     view_h_ = H;
-    const int kb_top = H - 688;
+    const int kb_top = H - 628;
     canvas.clear(255);
 
     // Top search bar (responsive width)
@@ -300,15 +330,16 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
     if (results_.empty()) {
         font_.draw_text(canvas, 48, 178, "热门搜索", 32, 30);
         int chip_w = (W - 96 - 40) / 3;
-        for (size_t i = 0; i < kHotKeywords.size(); ++i) {
+        size_t n_hot = std::min<size_t>(6, hot_keywords_.size());
+        for (size_t i = 0; i < n_hot; ++i) {
             int r = static_cast<int>(i / 3);
             int c = static_cast<int>(i % 3);
             int cx = 48 + c * (chip_w + 20);
             int cy = 208 + r * 108;
             canvas.stroke_rect(cx, cy, chip_w, 84, 2, 40);
-            int kw = font_.measure_width(kHotKeywords[i], 32);
+            int kw = font_.measure_width(hot_keywords_[i], 32);
             font_.draw_text_clipped(canvas, cx + std::max(10, (chip_w - kw) / 2), cy + 54, chip_w - 20,
-                                    kHotKeywords[i], 32, 0);
+                                    hot_keywords_[i], 32, 0);
         }
         if (!status_msg_.empty()) {
             font_.draw_text_clipped(canvas, 48, 468, W - 96, status_msg_, 32, 30);
@@ -321,10 +352,34 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
             int top = 126 + row * 170;
             const auto& sr = results_[i];
 
-            font_.draw_text_clipped(canvas, 48, top + 52, W - 280, sr.book.title, 38, 0);
-            font_.draw_text_clipped(canvas, 48, top + 96, W - 280, sr.book.author, 28, 35);
+            // Book cover thumbnail on left (96x136)
+            const int cov_x = 40;
+            const int cov_y = top + 16;
+            const int cov_w = 96;
+            const int cov_h = 136;
+            bool drew_cov = false;
+            if (!sr.book.cover_url.empty()) {
+                std::string cov_path;
+                if (api_.fetch_cover(sr.book.book_id, sr.book.cover_url, cov_path, false)) {
+                    GrayImage gi;
+                    if (load_eink_image(cov_path, cov_w, cov_h, gi, ImageFitMode::Cover)) {
+                        canvas.blit_gray(cov_x, cov_y, gi.width, gi.height, gi.pixels.data());
+                        drew_cov = true;
+                    }
+                }
+            }
+            if (!drew_cov) {
+                canvas.fill_rect(cov_x, cov_y, cov_w, cov_h, 240);
+                font_.draw_text_clipped(canvas, cov_x + 12, cov_y + 78, cov_w - 24, sr.book.title, 24, 60);
+            }
+            canvas.stroke_rect(cov_x, cov_y, cov_w, cov_h, 1, 140);
+
+            int tx = cov_x + cov_w + 20;
+            int text_max_w = std::max(160, W - tx - 240);
+            font_.draw_text_clipped(canvas, tx, top + 52, text_max_w, sr.book.title, 38, 0);
+            font_.draw_text_clipped(canvas, tx, top + 96, text_max_w, sr.book.author, 28, 35);
             if (!sr.intro.empty()) {
-                font_.draw_text_clipped(canvas, 48, top + 136, W - 280, sr.intro, 26, 55);
+                font_.draw_text_clipped(canvas, tx, top + 136, text_max_w, sr.intro, 26, 55);
             }
 
             // [+ 书架] / [已在书架] button
@@ -371,41 +426,33 @@ void SearchView::render(Canvas& canvas, Display& display, bool force_full) {
 void SearchView::render_keyboard(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = H - 688;
+    const int top = H - 628;
 
     canvas.fill_rect(0, top, W, H - top, 240);
     canvas.fill_rect(0, top, W, 3, 0);
 
-    // Syllable segmentation bar (Google Pinyin)
-    canvas.fill_rect(0, top + 3, W, 60, 232);
-    std::string seg = !seg_pinyin_.empty() ? seg_pinyin_
-                    : (chinese_mode_ ? "谷歌拼音（支持整句连拼 / 首字母简拼）" : "英文输入模式");
-    font_.draw_text_clipped(canvas, 28, top + 45, W - 56, seg, 30, 15);
-    canvas.draw_hline(0, top + 63, W, 140);
+    // Candidate bar (top + 3 .. top + 99, 6 large numbered candidates per page, no black highlight)
+    canvas.fill_rect(0, top + 3, W, 96, 255);
+    font_.draw_text(canvas, 14, top + 68, "‹", 42, cand_offset_ > 0 ? 0 : 180);
+    font_.draw_text(canvas, W - 36, top + 68, "›", 42,
+                    cand_offset_ + 6 < static_cast<int>(candidates_.size()) ? 0 : 180);
 
-    // Candidate bar (top + 64 .. top + 160, 4 large crisp candidates per page)
-    canvas.fill_rect(0, top + 64, W, 96, 255);
-    font_.draw_text(canvas, 32, top + 128, "‹", 44, cand_offset_ > 0 ? 0 : 180);
-    font_.draw_text(canvas, W - 58, top + 128, "›", 44,
-                    cand_offset_ + 4 < static_cast<int>(candidates_.size()) ? 0 : 180);
-
-    int slot_w = (W - 192) / 4;
-    for (int i = 0; i < 4; ++i) {
+    int slot_w = (W - 96) / 6;
+    for (int i = 0; i < 6; ++i) {
         size_t idx = static_cast<size_t>(cand_offset_ + i);
         if (idx >= candidates_.size()) break;
-        int cx = 96 + i * slot_w;
-        if (i == 0 && cand_offset_ == 0) {
-            canvas.fill_rect(cx + 6, top + 76, slot_w - 12, 72, 0);
-            int tw = font_.measure_width(candidates_[idx], 38);
-            font_.draw_text_clipped(canvas, cx + std::max(10, (slot_w - tw) / 2), top + 126, slot_w - 20,
-                                    candidates_[idx], 38, 255);
-        } else {
-            int tw = font_.measure_width(candidates_[idx], 38);
-            font_.draw_text_clipped(canvas, cx + std::max(10, (slot_w - tw) / 2), top + 126, slot_w - 20,
-                                    candidates_[idx], 38, 0);
-        }
+        int cx = 48 + i * slot_w;
+        if (i > 0) canvas.draw_vline(cx, top + 20, 62, 190);
+        std::string num = std::to_string(i + 1) + ".";
+        int nw = font_.measure_width(num, 26);
+        int cw = font_.measure_width(candidates_[idx], 38);
+        int total_w = nw + 2 + cw;
+        int sx = cx + std::max(6, (slot_w - total_w) / 2);
+        font_.draw_text(canvas, sx, top + 66, num, 26, 70);
+        font_.draw_text_clipped(canvas, sx + nw + 2, top + 68, std::max(40, cx + slot_w - (sx + nw + 2) - 4),
+                                candidates_[idx], 38, 0);
     }
-    canvas.draw_hline(0, top + 160, W, 120);
+    canvas.draw_hline(0, top + 100, W, 120);
 
     auto draw_key = [&](int x, int y, int w, int h, const std::string& lbl, int font_px,
                         bool inverted = false, bool fn = false) {
@@ -417,25 +464,37 @@ void SearchView::render_keyboard(Canvas& canvas) {
         font_.draw_text(canvas, x + (w - tw) / 2, y + h / 2 + font_px * 35 / 100, lbl, font_px, fg);
     };
 
+    bool show_upper = (!chinese_mode_ && shift_on_);
+    auto key_label = [&](const char* lower) -> std::string {
+        if (show_upper && lower[0] >= 'a' && lower[0] <= 'z') {
+            return std::string(1, static_cast<char>(lower[0] - 'a' + 'A'));
+        }
+        return std::string(lower);
+    };
+
     // Row 0: 10 large 44px letter keys
     int kw0 = (W - 32 - 9 * 8) / 10;
     for (int i = 0; i < 10; ++i) {
-        draw_key(16 + i * (kw0 + 8), top + 174, kw0, 114, kRow0[i], 44);
+        draw_key(16 + i * (kw0 + 8), top + 114, kw0, 114, key_label(kRow0[i]), 44);
     }
     // Row 1: 9 large 44px letter keys
     int kw1 = (W - 112 - 8 * 8) / 9;
     for (int i = 0; i < 9; ++i) {
-        draw_key(56 + i * (kw1 + 8), top + 302, kw1, 114, kRow1[i], 44);
+        draw_key(56 + i * (kw1 + 8), top + 242, kw1, 114, key_label(kRow1[i]), 44);
     }
-    // Row 2: 7 letters (44px) + Backspace (34px)
-    int kw2 = (W - 48 - 7 * 8) / 8;
-    for (int i = 0; i < 8; ++i) {
-        draw_key(24 + i * (kw2 + 8), top + 430, kw2, 114, i == 7 ? "退格" : kRow2[i],
-                 i == 7 ? 34 : 44, false, i == 7);
+    // Row 2: [大写] + 7 letters (44px) + [退格]
+    int side_w = (W - 32 - 8 * 8) * 14 / 100;
+    int kw2 = (W - 32 - 2 * side_w - 8 * 8) / 7;
+    draw_key(16, top + 370, side_w, 114, "大写", 34, show_upper, true);
+    int r2_x = 16 + side_w + 8;
+    for (int i = 0; i < 7; ++i) {
+        draw_key(r2_x + i * (kw2 + 8), top + 370, kw2, 114, key_label(kRow2[i]), 44);
     }
+    int bk_x = r2_x + 7 * (kw2 + 8);
+    draw_key(bk_x, top + 370, W - 16 - bk_x, 114, "退格", 34, false, true);
 
     // Bottom row: proportional to W -> [中/英] [清空] [空格] [收起] [搜索]
-    int by = top + 558;
+    int by = top + 498;
     int b0 = W * 16 / 100;
     int b1 = W * 14 / 100;
     int b2 = W * 30 / 100;

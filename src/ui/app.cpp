@@ -27,7 +27,7 @@ int App::run() {
 
     canvas_ = std::make_unique<Canvas>(display_->width(), display_->height());
     font_.init(cfg_.font_path);
-    pinyin_.init(cfg_.data_dir);
+    // Lazy-load Google Pinyin dictionary on first Search open for instant app startup!
 
     auth_ = std::make_unique<AuthService>(http_, cfg_);
     api_ = std::make_unique<WeReadApi>(http_, cfg_);
@@ -39,13 +39,12 @@ int App::run() {
     profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_);
     reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, cfg_, *display_, *input_);
 
-    // Restore session or enter QR login
+    // Restore session or enter QR login (prefer cached shelf for instant startup!)
     if (auth_->restore_session()) {
-        auth_->renew_session();
-        sync_->flush_offline_queue();
         screen_ = Screen::Shelf;
-        shelf_view_->enter();
+        shelf_view_->enter(true);
         shelf_view_->render(*canvas_, *display_, true);
+        sync_->flush_offline_queue();
     } else {
         screen_ = Screen::Login;
         login_view_->enter();
@@ -92,6 +91,7 @@ int App::run() {
                 login_view_->enter();
                 login_view_->render(*canvas_, *display_, true);
             } else if (act == ShelfAction::OpenSearch) {
+                if (!pinyin_.ready()) pinyin_.init(cfg_.data_dir);
                 screen_ = Screen::Search;
                 search_view_->enter();
                 search_view_->render(*canvas_, *display_, true);
@@ -148,6 +148,7 @@ int App::run() {
                 shelf_view_->render(*canvas_, *display_, true);
             } else if (act == ProfileAction::Logout) {
                 auth_->logout();
+                api_->clear_runtime_cache();
                 shelf_view_->clear_state();
                 last_read_book_ = BookItem{};
                 screen_ = Screen::Login;

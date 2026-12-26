@@ -43,9 +43,12 @@ private:
     std::vector<std::string> candidates_;
     int cand_offset_ = 0;
     bool chinese_mode_ = true;
+    bool shift_on_ = false;
     bool kb_visible_ = true;
 
     std::vector<SearchBookResult> results_;
+    std::vector<std::string> hot_keywords_;
+    bool hot_loaded_ = false;
     int result_page_ = 0;
     std::string status_msg_;
     int view_w_ = 1072;

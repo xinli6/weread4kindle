@@ -2,6 +2,7 @@
 #include "core/log.hpp"
 #include "render/image.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -25,6 +26,8 @@ bool ReaderView::open_book(const BookItem& book) {
     cur_chapter_pos_ = 0;
     cur_page_ = 0;
     panel_ = PanelMode::None;
+    toc_top_only_ = false;
+    toc_collapsed_groups_.clear();
     pending_font_download_idx_ = -1;
     turns_since_full_ = 0;
     last_rendered_dl_done_ = -1;
@@ -39,10 +42,51 @@ bool ReaderView::open_book(const BookItem& book) {
         return false;
     }
 
+    // Some WeRead TXT books omit "第N章" in both chapterInfos and body text while the
+    // official app displays chapter numbers. Auto-prepend "第N章 " cleanly when absent.
+    if (book_.format == "txt" && !chapters_.empty()) {
+        auto starts_with_any = [](const std::string& s, std::initializer_list<const char*> prefixes) {
+            for (const char* p : prefixes) {
+                size_t n = std::char_traits<char>::length(p);
+                if (s.size() >= n && s.compare(0, n, p) == 0) return true;
+            }
+            return false;
+        };
+        auto is_front_or_back_matter = [&](const std::string& t) {
+            return starts_with_any(t, {
+                "序", "自序", "代序", "前言", "引子", "楔子", "导言", "导读",
+                "内容简介", "作者简介", "简介", "目录", "版权", "封",
+                "后记", "尾声", "番外", "附录", "致谢", "结语", "跋", "完本感言"
+            });
+        };
+        auto already_numbered = [&](const std::string& t) {
+            if (t.empty()) return true;
+            if (std::isdigit(static_cast<unsigned char>(t[0]))) return true;
+            return starts_with_any(t, {"第", "卷", "Chapter", "CHAPTER", "chapter", "Prologue", "Epilogue"});
+        };
+
+        int main_count = 0, unnumbered_count = 0;
+        for (const auto& ch : chapters_) {
+            if (ch.title.empty() || is_front_or_back_matter(ch.title)) continue;
+            ++main_count;
+            if (!already_numbered(ch.title)) ++unnumbered_count;
+        }
+        if (main_count > 0 && unnumbered_count * 2 > main_count) {
+            int seq = 0;
+            for (auto& ch : chapters_) {
+                if (ch.title.empty() || is_front_or_back_matter(ch.title)) continue;
+                ++seq;
+                if (!already_numbered(ch.title)) {
+                    ch.title = "第" + std::to_string(seq) + "章 " + ch.title;
+                }
+            }
+        }
+    }
+
     BookProgress prog;
     int target_uid = book_.chapter_uid;
     int target_offset = book_.chapter_offset;
-    if (api_.fetch_book_progress(book_.book_id, prog)) {
+    if (book_.book_id.rfind("MP_", 0) != 0 && api_.fetch_book_progress(book_.book_id, prog)) {
         if (prog.chapter_uid > 0) {
             target_uid = prog.chapter_uid;
             target_offset = prog.chapter_offset;
@@ -78,13 +122,14 @@ void ReaderView::close_book() {
     sync_.sync_now(static_cast<int64_t>(std::time(nullptr)));
 }
 
-bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target_offset) {
+bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target_offset, bool force_refresh) {
     if (chapter_list_idx < 0 || chapter_list_idx >= static_cast<int>(chapters_.size())) return false;
     cur_chapter_pos_ = chapter_list_idx;
     const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
 
     std::string html, err;
-    if (!api_.fetch_chapter_content(book_.book_id, ch.chapter_uid, book_.format, html, &err)) {
+    if (!api_.fetch_chapter_content(book_.book_id, ch.chapter_uid, book_.format, html, &err,
+                                    force_refresh, ch.review_id)) {
         error_msg_ = "章节加载失败: " + err;
         pages_.clear();
         dirty_ = true;
@@ -92,13 +137,14 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
     }
     error_msg_.clear();
     cur_blocks_ = Paginator::html_to_blocks(html, book_.book_id);
+    // Only probe already-cached images here; uncached images lazy-load on the current page in render_page()
+    // so image-heavy chapters & WeChat MP articles open and clear cache instantly without freezing!
     for (auto& blk : cur_blocks_) {
-        if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
-            std::string img_path;
-            if (api_.fetch_image(book_.book_id, blk.image_url, img_path)) {
-                if (blk.orig_w <= 0 || blk.orig_h <= 0) {
-                    probe_image_size(img_path, blk.orig_w, blk.orig_h);
-                }
+        if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty() &&
+            (blk.orig_w <= 0 || blk.orig_h <= 0)) {
+            std::string img_path = api_.cached_image_path(book_.book_id, blk.image_url);
+            if (!img_path.empty()) {
+                probe_image_size(img_path, blk.orig_w, blk.orig_h);
             }
         }
     }
@@ -170,7 +216,7 @@ std::string ReaderView::current_font_display_name() const {
     return base.empty() ? "系统默认" : base;
 }
 
-void ReaderView::start_background_download() {
+void ReaderView::start_background_download(bool force_refresh) {
     if (dl_active_.load()) {
         // Tapping again while downloading cancels cleanly
         dl_cancel_.store(true);
@@ -194,12 +240,12 @@ void ReaderView::start_background_download() {
 
     BookItem book_copy = book_;
     std::vector<ChapterInfo> chs_copy = chapters_;
-    dl_thread_ = std::thread([this, book_copy, chs_copy]() {
+    dl_thread_ = std::thread([this, book_copy, chs_copy, force_refresh]() {
         api_.download_full_book(book_copy, chs_copy, [this](int done, int total, const std::string&) {
             dl_done_.store(done);
             dl_total_.store(total);
             return !dl_cancel_.load();
-        });
+        }, force_refresh);
         dl_active_.store(false);
     });
 }
@@ -301,24 +347,102 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     sync_.on_user_activity(now);
     if (ev.type != EventType::None) toast_msg_.clear();
 
-    // ---- 0. Full-Screen Image Viewer (with 90° rotation) ----
+    // ---- 0. Full-Screen Image Viewer (prev/next, rotate, fit-width scroll, contrast boost) ----
     if (panel_ == PanelMode::ImageViewer) {
-        if (ev.type == EventType::Tap) {
-            const int H = display_.height();
-            const int W = display_.width();
-            if (ev.y >= H - 124 && ev.x < W / 2) {
-                viewer_rotation_ = (viewer_rotation_ + 90) % 360;
+        const int H = display_.height();
+        const int W = display_.width();
+        const int nav_y = H - 184;
+        const int bar_y = H - 112;
+        const int view_h = nav_y - 16;
+
+        auto step_image = [&](int delta) -> bool {
+            int next_idx = viewer_img_idx_ + delta;
+            if (next_idx >= 0 && next_idx < static_cast<int>(viewer_img_urls_.size())) {
+                viewer_img_idx_ = next_idx;
+                viewer_img_url_ = viewer_img_urls_[static_cast<size_t>(viewer_img_idx_)];
+                viewer_rotation_ = 0;
+                viewer_scroll_y_ = 0;
+                viewer_img_total_h_ = 0;
                 dirty_ = true;
-                return ReaderAction::None;
+                return true;
             }
-            // Tap [关闭] or anywhere on the image -> exit image viewer with clean full refresh
+            return false;
+        };
+
+        auto scroll_or_step = [&](int delta) {
+            int max_scroll = std::max(0, viewer_img_total_h_ - view_h);
+            int step = std::max(120, view_h * 80 / 100);
+            if (viewer_fit_width_ && max_scroll > 0) {
+                if (delta > 0 && viewer_scroll_y_ < max_scroll) {
+                    viewer_scroll_y_ = std::min(max_scroll, viewer_scroll_y_ + step);
+                    dirty_ = true;
+                    return;
+                }
+                if (delta < 0 && viewer_scroll_y_ > 0) {
+                    viewer_scroll_y_ = std::max(0, viewer_scroll_y_ - step);
+                    dirty_ = true;
+                    return;
+                }
+            }
+            step_image(delta);
+        };
+
+        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
+            scroll_or_step(-1);
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
+            scroll_or_step(1);
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::MenuToggle) {
             panel_ = PanelMode::None;
             turns_since_full_ = cfg_.full_refresh_every;
             dirty_ = true;
             return ReaderAction::None;
         }
-        if (ev.type == EventType::MenuToggle || ev.type == EventType::NextPage ||
-            ev.type == EventType::PrevPage) {
+        if (ev.type == EventType::Tap) {
+            if (ev.y >= bar_y) {
+                int col = std::clamp(ev.x * 5 / W, 0, 4);
+                if (col == 0) {
+                    viewer_rotation_ = (viewer_rotation_ + 270) % 360;
+                    viewer_scroll_y_ = 0;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                } else if (col == 1) {
+                    viewer_rotation_ = (viewer_rotation_ + 90) % 360;
+                    viewer_scroll_y_ = 0;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                } else if (col == 2) {
+                    viewer_fit_width_ = !viewer_fit_width_;
+                    viewer_scroll_y_ = 0;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                } else if (col == 3) {
+                    viewer_high_contrast_ = !viewer_high_contrast_;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                }
+                // col == 4: [关闭]
+                panel_ = PanelMode::None;
+                turns_since_full_ = cfg_.full_refresh_every;
+                dirty_ = true;
+                return ReaderAction::None;
+            }
+            if (ev.y >= nav_y) {
+                if (ev.x < W / 3) step_image(-1);
+                else if (ev.x > (W * 2) / 3) step_image(1);
+                return ReaderAction::None;
+            }
+            // In FitWidth tall-image mode, tapping top/bottom 25% scrolls up/down
+            if (viewer_fit_width_ && viewer_img_total_h_ > view_h) {
+                if (ev.y < view_h * 28 / 100) { scroll_or_step(-1); return ReaderAction::None; }
+                if (ev.y > view_h * 72 / 100) { scroll_or_step(1); return ReaderAction::None; }
+            }
+            // Tapping left/right edge flips prev/next; tapping center closes viewer
+            if (ev.x < W * 22 / 100 && step_image(-1)) return ReaderAction::None;
+            if (ev.x > W * 78 / 100 && step_image(1)) return ReaderAction::None;
             panel_ = PanelMode::None;
             turns_since_full_ = cfg_.full_refresh_every;
             dirty_ = true;
@@ -327,12 +451,15 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 1. TOC Overlay ----
+    // ---- 1. TOC Overlay (hierarchical, collapsible, top-level filter, jump to current) ----
     if (panel_ == PanelMode::Toc) {
         const int W = display_.width();
         const int H = display_.height();
         int toc_per_page = std::max(8, (H - 232) / 120);
-        int max_toc_pages = std::max(1, static_cast<int>((chapters_.size() + toc_per_page - 1) / toc_per_page));
+        auto visible = build_visible_toc();
+        int max_toc_pages = std::max(1, static_cast<int>((visible.size() + toc_per_page - 1) / toc_per_page));
+        if (toc_page_ >= max_toc_pages) toc_page_ = max_toc_pages - 1;
+
         if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
             if (toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
             return ReaderAction::None;
@@ -347,7 +474,28 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return ReaderAction::None;
         }
         if (ev.type == EventType::Tap) {
-            if (ev.y < 114) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
+            // Top bar (y < 114): [只看一级/展开全部] [当前章] [关闭]
+            if (ev.y < 114) {
+                int x_close = W - 36 - 96;
+                int x_cur   = x_close - 14 - 124;
+                int x_mode  = x_cur - 14 - 156;
+                if (ev.x >= x_close - 10) {
+                    panel_ = PanelMode::None;
+                    dirty_ = true;
+                } else if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
+                    jump_toc_to_current();
+                    dirty_ = true;
+                } else if (toc_has_hierarchy() && ev.x >= x_mode - 8 && ev.x < x_cur - 8) {
+                    toc_top_only_ = !toc_top_only_;
+                    toc_collapsed_groups_.clear();
+                    toc_page_ = 0;
+                    dirty_ = true;
+                } else if (ev.x < 220) {
+                    panel_ = PanelMode::None;
+                    dirty_ = true;
+                }
+                return ReaderAction::None;
+            }
             if (ev.y > H - 114) {
                 if (ev.x < W / 3 && toc_page_ > 0) { --toc_page_; dirty_ = true; }
                 else if (ev.x > (W * 2) / 3 && toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
@@ -355,10 +503,32 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             }
             int row = (ev.y - 122) / 120;
             if (row >= 0 && row < toc_per_page) {
-                int idx = toc_page_ * toc_per_page + row;
-                if (idx < static_cast<int>(chapters_.size())) {
+                size_t vidx = static_cast<size_t>(toc_page_ * toc_per_page + row);
+                if (vidx < visible.size()) {
+                    int ch_idx = visible[vidx];
+                    // Tap left fold triangle on a parent chapter -> toggle collapse/expand
+                    if (ev.x < 126 && toc_group_has_children(ch_idx)) {
+                        if (toc_top_only_) {
+                            // Expanding a single group exits global top-only mode and collapses others
+                            toc_top_only_ = false;
+                            int min_lv = toc_min_level();
+                            toc_collapsed_groups_.clear();
+                            for (int i = 0; i < static_cast<int>(chapters_.size()); ++i) {
+                                if (chapters_[static_cast<size_t>(i)].level <= min_lv &&
+                                    toc_group_has_children(i) && i != ch_idx) {
+                                    toc_collapsed_groups_.insert(i);
+                                }
+                            }
+                        } else if (toc_collapsed_groups_.count(ch_idx)) {
+                            toc_collapsed_groups_.erase(ch_idx);
+                        } else {
+                            toc_collapsed_groups_.insert(ch_idx);
+                        }
+                        dirty_ = true;
+                        return ReaderAction::None;
+                    }
                     panel_ = PanelMode::None;
-                    load_chapter(idx, false);
+                    load_chapter(ch_idx, false);
                     update_sync_position();
                     sync_.sync_now(now);
                 }
@@ -491,9 +661,31 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
         if (ev.type == EventType::Tap) {
             if (ev.y < 110) {
-                if (ev.x < 240) { close_book(); return ReaderAction::BackToShelf; }
-                if (ev.x >= W - 352 && ev.x < W - 172) { start_background_download(); }
-                else if (ev.x >= W - 172) { update_sync_position(); sync_.sync_now(now); dirty_ = true; }
+                if (ev.x < 180) { close_book(); return ReaderAction::BackToShelf; }
+                int x_sync  = W - 28 - 96;
+                int x_dl    = x_sync - 12 - 136;
+                int x_clear = x_dl - 12 - 112;
+                if (ev.x >= x_clear - 6 && ev.x < x_dl - 6) {
+                    // [清缓存]: clear ONLY current book's cache and reload current chapter
+                    stop_background_download();
+                    panel_ = PanelMode::None;
+                    api_.clear_book_cache(book_.book_id);
+                    if (load_chapter(cur_chapter_pos_, false, 0, true)) {
+                        toast_msg_ = "本书缓存已清空";
+                    }
+                    turns_since_full_ = cfg_.full_refresh_every;
+                    dirty_ = true;
+                } else if (ev.x >= x_dl - 6 && ev.x < x_sync - 6) {
+                    int cached_cnt = api_.count_cached_chapters(book_.book_id, chapters_);
+                    bool already_offline = (cached_cnt >= static_cast<int>(chapters_.size()) && !chapters_.empty());
+                    if (!already_offline) {
+                        start_background_download(false);
+                    }
+                } else if (ev.x >= x_sync - 6) {
+                    update_sync_position();
+                    sync_.sync_now(now);
+                    dirty_ = true;
+                }
                 return ReaderAction::None;
             }
             if (ev.y < top) {
@@ -513,8 +705,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 return ReaderAction::None;
             }
             int col = ev.x * 4 / W;
-            int toc_per_page = std::max(8, (H - 232) / 120);
-            if (col == 0) { panel_ = PanelMode::Toc; toc_page_ = cur_chapter_pos_ / toc_per_page; dirty_ = true; }
+            if (col == 0) { panel_ = PanelMode::Toc; jump_toc_to_current(); dirty_ = true; }
             else if (col == 1) { panel_ = PanelMode::Brightness; dirty_ = true; }
             else if (col == 2) { panel_ = PanelMode::Typography; dirty_ = true; }
             else if (col == 3) { panel_ = PanelMode::None; turns_since_full_ = cfg_.full_refresh_every; dirty_ = true; }
@@ -539,8 +730,26 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             for (const auto& img : pg.images) {
                 if (ev.x >= img.x - 16 && ev.x <= img.x + img.max_w + 16 &&
                     ev.y >= img.y - 16 && ev.y <= img.y + img.max_h + 16) {
+                    viewer_img_urls_.clear();
+                    viewer_img_idx_ = -1;
+                    for (const auto& blk : cur_blocks_) {
+                        if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
+                            if (viewer_img_idx_ < 0 && blk.image_url == img.url) {
+                                viewer_img_idx_ = static_cast<int>(viewer_img_urls_.size());
+                            }
+                            viewer_img_urls_.push_back(blk.image_url);
+                        }
+                    }
+                    if (viewer_img_urls_.empty() || viewer_img_idx_ < 0) {
+                        viewer_img_urls_.push_back(img.url);
+                        viewer_img_idx_ = static_cast<int>(viewer_img_urls_.size()) - 1;
+                    }
                     viewer_img_url_ = img.url;
                     viewer_rotation_ = 0;
+                    viewer_high_contrast_ = false;
+                    viewer_fit_width_ = false;
+                    viewer_scroll_y_ = 0;
+                    viewer_img_total_h_ = 0;
                     panel_ = PanelMode::ImageViewer;
                     dirty_ = true;
                     return ReaderAction::None;
@@ -725,9 +934,22 @@ void ReaderView::render_top_bar(Canvas& canvas) {
     canvas.fill_rect(0, 0, W, 110, 255);
     canvas.fill_rect(0, 108, W, 2, 0);
 
-    font_.draw_text(canvas, 44, 70, "‹ 书架", 32, 0);
-    int tw = std::min(440, font_.measure_width(book_.title, 30));
-    font_.draw_text_clipped(canvas, (W - tw) / 2, 70, 440, book_.title, 30, 0);
+    font_.draw_text(canvas, 36, 70, "‹ 书架", 32, 0);
+
+    int x_sync  = W - 28 - 96;
+    int x_dl    = x_sync - 12 - 136;
+    int x_clear = x_dl - 12 - 112;
+
+    int title_max_w = std::max(180, x_clear - 196);
+    font_.draw_text_clipped(canvas, 174, 70, title_max_w, book_.title, 30, 0);
+
+    auto draw_btn = [&](int x, int w, const std::string& lbl) {
+        canvas.stroke_rect(x, 28, w, 54, 2, 60);
+        int lw = font_.measure_width(lbl, 24);
+        font_.draw_text(canvas, x + (w - lw) / 2, 64, lbl, 24, 0);
+    };
+
+    draw_btn(x_clear, 112, "清缓存");
 
     int cached_cnt = api_.count_cached_chapters(book_.book_id, chapters_);
     std::string dl_txt;
@@ -738,15 +960,8 @@ void ReaderView::render_top_bar(Canvas& canvas) {
     } else {
         dl_txt = "下载整本";
     }
-    int dl_x = W - 346;
-    canvas.stroke_rect(dl_x, 28, 156, 54, 2, 60);
-    int dw = font_.measure_width(dl_txt, 24);
-    font_.draw_text(canvas, dl_x + (156 - dw) / 2, 64, dl_txt, 24, 0);
-
-    int sync_x = W - 172;
-    canvas.stroke_rect(sync_x, 28, 126, 54, 2, 60);
-    int sw = font_.measure_width("同步", 24);
-    font_.draw_text(canvas, sync_x + (126 - sw) / 2, 64, "同步", 24, 0);
+    draw_btn(x_dl,   136, dl_txt);
+    draw_btn(x_sync,  96, "同步");
 }
 
 void ReaderView::render_main_menu(Canvas& canvas) {
@@ -922,29 +1137,158 @@ void ReaderView::render_brightness_panel(Canvas& canvas) {
     font_.draw_text(canvas, W - 128, top + 162, "＋", 32, 0);
 }
 
+int ReaderView::toc_min_level() const {
+    int mn = 99;
+    for (const auto& ch : chapters_) {
+        if (ch.level > 0 && ch.level < mn) mn = ch.level;
+    }
+    return mn == 99 ? 1 : mn;
+}
+
+bool ReaderView::toc_has_hierarchy() const {
+    int mn = toc_min_level();
+    for (const auto& ch : chapters_) {
+        if (ch.level > mn) return true;
+    }
+    return false;
+}
+
+bool ReaderView::toc_group_has_children(int idx) const {
+    if (idx < 0 || idx + 1 >= static_cast<int>(chapters_.size())) return false;
+    int mn = toc_min_level();
+    if (chapters_[static_cast<size_t>(idx)].level > mn) return false;
+    return chapters_[static_cast<size_t>(idx + 1)].level > mn;
+}
+
+std::vector<int> ReaderView::build_visible_toc() const {
+    std::vector<int> out;
+    int mn = toc_min_level();
+    bool hiding_children = false;
+    for (int i = 0; i < static_cast<int>(chapters_.size()); ++i) {
+        int lv = chapters_[static_cast<size_t>(i)].level;
+        if (lv <= mn) {
+            out.push_back(i);
+            hiding_children = toc_top_only_ || (toc_collapsed_groups_.count(i) > 0);
+        } else if (!hiding_children) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+void ReaderView::jump_toc_to_current() {
+    if (chapters_.empty()) { toc_page_ = 0; return; }
+    int mn = toc_min_level();
+    // If current chapter is a sub-chapter, make sure its parent group is expanded
+    if (cur_chapter_pos_ >= 0 && cur_chapter_pos_ < static_cast<int>(chapters_.size()) &&
+        chapters_[static_cast<size_t>(cur_chapter_pos_)].level > mn) {
+        if (toc_top_only_) {
+            toc_top_only_ = false;
+            toc_collapsed_groups_.clear();
+        }
+        for (int i = cur_chapter_pos_ - 1; i >= 0; --i) {
+            if (chapters_[static_cast<size_t>(i)].level <= mn) {
+                toc_collapsed_groups_.erase(i);
+                break;
+            }
+        }
+    }
+    auto visible = build_visible_toc();
+    int pos_in_vis = 0;
+    for (int i = 0; i < static_cast<int>(visible.size()); ++i) {
+        if (visible[static_cast<size_t>(i)] == cur_chapter_pos_) { pos_in_vis = i; break; }
+    }
+    int toc_per_page = std::max(8, (display_.height() - 232) / 120);
+    toc_page_ = pos_in_vis / toc_per_page;
+}
+
 void ReaderView::render_toc_overlay(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
     int toc_per_page = std::max(8, (H - 232) / 120);
+    int min_lv = toc_min_level();
+    bool has_hier = toc_has_hierarchy();
+    auto visible = build_visible_toc();
 
-    font_.draw_text(canvas, 56, 78, "目录", 44, 0);
-    int cw = font_.measure_width("关闭", 34);
-    font_.draw_text(canvas, W - 56 - cw, 76, "关闭", 34, 0);
+    font_.draw_text(canvas, 48, 78, "目录", 44, 0, true);
+
+    auto draw_hdr_btn = [&](int x, int w, const std::string& lbl, bool active = false) {
+        if (active) {
+            canvas.fill_rect(x, 28, w, 58, 0);
+            int lw = font_.measure_width(lbl, 26);
+            font_.draw_text(canvas, x + (w - lw) / 2, 66, lbl, 26, 255);
+        } else {
+            canvas.stroke_rect(x, 28, w, 58, 2, 40);
+            int lw = font_.measure_width(lbl, 26);
+            font_.draw_text(canvas, x + (w - lw) / 2, 66, lbl, 26, 0);
+        }
+    };
+
+    int x_close = W - 36 - 96;
+    int x_cur   = x_close - 14 - 124;
+    int x_mode  = x_cur - 14 - 156;
+    if (has_hier) {
+        draw_hdr_btn(x_mode, 156, toc_top_only_ ? "展开全部" : "只看一级", toc_top_only_);
+    }
+    draw_hdr_btn(x_cur,   124, "当前章", false);
+    draw_hdr_btn(x_close,  96, "关闭",   false);
     canvas.fill_rect(0, 112, W, 3, 0);
 
+    int max_pages = std::max(1, static_cast<int>((visible.size() + toc_per_page - 1) / toc_per_page));
+    if (toc_page_ >= max_pages) toc_page_ = max_pages - 1;
     size_t start = static_cast<size_t>(toc_page_ * toc_per_page);
-    size_t end = std::min(chapters_.size(), start + toc_per_page);
-    for (size_t i = start; i < end; ++i) {
-        int row = static_cast<int>(i - start);
+    size_t end = std::min(visible.size(), start + toc_per_page);
+
+    for (size_t vi = start; vi < end; ++vi) {
+        int ch_idx = visible[vi];
+        const auto& ch = chapters_[static_cast<size_t>(ch_idx)];
+        int row = static_cast<int>(vi - start);
         int top = 122 + row * 120;
-        bool is_cur = (static_cast<int>(i) == cur_chapter_pos_);
+        bool is_cur = (ch_idx == cur_chapter_pos_);
         if (is_cur) {
             canvas.fill_rect(36, top + 8, W - 72, 102, 232);
             canvas.fill_rect(36, top + 8, 8, 102, 0);
         }
-        bool cached = api_.is_chapter_cached(book_.book_id, chapters_[i].chapter_uid);
-        int text_max_w = cached ? (W - 220) : (W - 120);
-        font_.draw_text_clipped(canvas, 64, top + 74, text_max_w, chapters_[i].title, 36, 0);
+
+        int depth = std::max(0, ch.level - min_lv);
+        bool is_parent = toc_group_has_children(ch_idx);
+        bool is_collapsed = is_parent && (toc_top_only_ || toc_collapsed_groups_.count(ch_idx) > 0);
+
+        int text_x = 64 + std::min(depth, 3) * 40;
+        if (has_hier) {
+            if (is_parent) {
+                // Draw crisp solid geometric triangle (CJK fonts lack U+25B8/U+25BE glyphs)
+                const int cx = 72;
+                const int cy = top + 60;
+                if (is_collapsed) {
+                    const int half_h = 9;
+                    const int left_x = cx - 5;
+                    for (int dy = -half_h; dy <= half_h; ++dy) {
+                        int w = (half_h - std::abs(dy)) * 12 / half_h + 1;
+                        canvas.draw_hline(left_x, cy + dy, w, 0);
+                    }
+                } else {
+                    const int h = 11;
+                    const int top_y = cy - 5;
+                    for (int dy = 0; dy < h; ++dy) {
+                        int half_w = (h - 1 - dy) * 9 / (h - 1);
+                        canvas.draw_hline(cx - half_w, top_y + dy, half_w * 2 + 1, 0);
+                    }
+                }
+                text_x = 104;
+            } else if (depth == 0) {
+                text_x = 104;
+            } else {
+                text_x = 104 + std::min(depth, 3) * 38;
+            }
+        }
+
+        bool cached = api_.is_chapter_cached(book_.book_id, ch.chapter_uid, ch.review_id);
+        int right_pad = cached ? 168 : 60;
+        int font_px = (depth == 0) ? 36 : 32;
+        bool bold_row = is_cur || (has_hier && depth == 0);
+        font_.draw_text_clipped(canvas, text_x, top + 74, std::max(120, W - text_x - right_pad),
+                                ch.title, font_px, 0, bold_row);
         if (cached) {
             int lw = font_.measure_width("已缓存", 26);
             font_.draw_text(canvas, W - 56 - lw, top + 72, "已缓存", 26, 60);
@@ -953,7 +1297,6 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     }
 
     canvas.draw_hline(0, H - 110, W, 140);
-    int max_pages = std::max(1, static_cast<int>((chapters_.size() + toc_per_page - 1) / toc_per_page));
     std::string pinfo = std::to_string(toc_page_ + 1) + " / " + std::to_string(max_pages);
     int pw = font_.measure_width(pinfo, 32);
     font_.draw_text(canvas, (W - pw) / 2, H - 42, pinfo, 32, 0);
@@ -967,36 +1310,80 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
 void ReaderView::render_image_viewer(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int bar_h = 116;
+    const int nav_h = 72;
+    const int bar_h = 112;
+    const int bottom_h = nav_h + bar_h;
+    const int view_h = H - bottom_h - 16;
     canvas.clear(255);
 
     std::string img_path;
     GrayImage gi;
+    ImageFitMode fit_mode = viewer_fit_width_ ? ImageFitMode::FitWidth : ImageFitMode::Contain;
+    int target_w = viewer_fit_width_ ? (W - 16) : (W - 24);
+    int target_h = viewer_fit_width_ ? view_h : (H - bottom_h - 24);
+
     if (api_.fetch_image(book_.book_id, viewer_img_url_, img_path) &&
-        load_eink_image(img_path, W - 24, H - bar_h - 24, gi, ImageFitMode::Contain, viewer_rotation_, true)) {
+        load_eink_image(img_path, target_w, target_h, gi, fit_mode,
+                        viewer_rotation_, true, viewer_high_contrast_)) {
+        viewer_img_total_h_ = gi.height;
         int dx = (W - gi.width) / 2;
-        int dy = (H - bar_h - gi.height) / 2;
-        canvas.blit_gray(dx, dy, gi.width, gi.height, gi.pixels.data());
+        if (gi.height <= view_h) {
+            viewer_scroll_y_ = 0;
+            int dy = (H - bottom_h - gi.height) / 2;
+            canvas.blit_gray(dx, dy, gi.width, gi.height, gi.pixels.data());
+        } else {
+            int max_scroll = gi.height - view_h;
+            viewer_scroll_y_ = std::clamp(viewer_scroll_y_, 0, max_scroll);
+            int slice_h = std::min(view_h, gi.height - viewer_scroll_y_);
+            const uint8_t* slice_ptr = gi.pixels.data() + static_cast<size_t>(viewer_scroll_y_) * gi.width;
+            canvas.blit_gray(dx, 8, gi.width, slice_h, slice_ptr);
+            // Crisp vertical scrollbar indicator on right edge for tall images
+            int sb_h = std::max(36, view_h * view_h / gi.height);
+            int sb_y = 8 + (view_h - sb_h) * viewer_scroll_y_ / std::max(1, max_scroll);
+            canvas.fill_rect(W - 8, 8, 4, view_h, 210);
+            canvas.fill_rect(W - 8, sb_y, 4, sb_h, 0);
+        }
     } else {
+        viewer_img_total_h_ = 0;
         std::string ph = "图片加载失败";
         int pw = font_.measure_width(ph, 34);
-        font_.draw_text(canvas, (W - pw) / 2, (H - bar_h) / 2, ph, 34, 0);
+        font_.draw_text(canvas, (W - pw) / 2, (H - bottom_h) / 2, ph, 34, 0);
     }
 
-    // Crisp bottom action bar: [ 旋转 90° ] | [ 关闭 ]
+    // Prev / Next image navigation strip
+    int nav_y = H - bottom_h;
+    canvas.fill_rect(0, nav_y, W, nav_h, 255);
+    canvas.draw_hline(0, nav_y, W, 160);
+    int total_imgs = std::max(1, static_cast<int>(viewer_img_urls_.size()));
+    bool has_prev = (viewer_img_idx_ > 0);
+    bool has_next = (viewer_img_idx_ + 1 < total_imgs);
+    font_.draw_text(canvas, 44, nav_y + 48, "‹ 上一张", 30, has_prev ? 0 : 180);
+    std::string cnt_str = "第 " + std::to_string(viewer_img_idx_ + 1) + " / " + std::to_string(total_imgs) + " 张";
+    int cnt_w = font_.measure_width(cnt_str, 28);
+    font_.draw_text(canvas, (W - cnt_w) / 2, nav_y + 48, cnt_str, 28, 40);
+    int nxt_w = font_.measure_width("下一张 ›", 30);
+    font_.draw_text(canvas, W - 44 - nxt_w, nav_y + 48, "下一张 ›", 30, has_next ? 0 : 180);
+
+    // Crisp 5-column action bar: [ 左旋 ] | [ 右旋 ] | [ 适应宽度 ] | [ 增强对比 ] | [ 关闭 ]
     int bar_y = H - bar_h;
+    int col_w = W / 5;
     canvas.fill_rect(0, bar_y, W, bar_h, 255);
     canvas.fill_rect(0, bar_y, W, 3, 0);
-    canvas.fill_rect(W / 2 - 1, bar_y + 20, 2, bar_h - 40, 140);
+    for (int i = 1; i < 5; ++i) {
+        canvas.fill_rect(col_w * i - 1, bar_y + 20, 2, bar_h - 40, 140);
+    }
 
-    std::string rot_lbl = (viewer_rotation_ == 0)
-        ? "旋转 90°"
-        : ("旋转 90° (" + std::to_string(viewer_rotation_) + "°)");
-    int rw = font_.measure_width(rot_lbl, 34);
-    font_.draw_text(canvas, (W / 2 - rw) / 2, bar_y + 72, rot_lbl, 34, 0);
-
-    int cw = font_.measure_width("关闭", 34);
-    font_.draw_text(canvas, W / 2 + (W / 2 - cw) / 2, bar_y + 72, "关闭", 34, 0);
+    const char* labels[5] = {"左旋", "右旋", "适应宽度", "增强对比", "关闭"};
+    for (int i = 0; i < 5; ++i) {
+        int cx = col_w * i;
+        int cw = (i == 4) ? (W - cx) : col_w;
+        bool active = (i == 2 && viewer_fit_width_) || (i == 3 && viewer_high_contrast_);
+        if (active) {
+            canvas.fill_rect(cx + 8, bar_y + 18, cw - 16, bar_h - 36, 0);
+        }
+        int tw = font_.measure_width(labels[i], 30);
+        font_.draw_text(canvas, cx + (cw - tw) / 2, bar_y + 68, labels[i], 30, active ? 255 : 0);
+    }
 }
 
 } // namespace wr

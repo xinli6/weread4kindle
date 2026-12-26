@@ -12,15 +12,17 @@ struct GrayImage {
 };
 
 enum class ImageFitMode {
-    Contain, // Preserve entire image within (max_w, max_h), no cropping (for illustrations)
-    Cover    // Fill (max_w, max_h) edge-to-edge with center crop, no white borders (for covers/lockscreen)
+    Contain,  // Preserve entire image within (max_w, max_h), no cropping (default for illustrations)
+    Cover,    // Fill (max_w, max_h) edge-to-edge with center crop, no white borders (for covers/lockscreen)
+    FitWidth  // Scale to full max_w width, preserving aspect ratio (height may exceed max_h for tall images)
 };
 
 // Decode JPEG/PNG/GIF/BMP file, scale according to fit mode, optionally rotate (0/90/180/270 deg),
 // and apply fast integer 16-level E-Ink Floyd-Steinberg dithering.
 bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& out,
                      ImageFitMode fit = ImageFitMode::Contain,
-                     int rotate_deg = 0, bool allow_upscale = false);
+                     int rotate_deg = 0, bool allow_upscale = false,
+                     bool enhance_contrast = false);
 
 // Fast probe image dimensions without decoding full pixels.
 bool probe_image_size(const std::string& path, int& out_w, int& out_h);

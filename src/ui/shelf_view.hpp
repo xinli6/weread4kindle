@@ -24,15 +24,16 @@ class ShelfView {
 public:
     ShelfView(WeReadApi& api, FontEngine& font);
 
-    void enter();
+    void enter(bool prefer_cache = false);
     void resume(); // Instant return from Reader without blocking network reload
     void clear_state();
+    void clear_cover_cache() { cover_cache_.clear(); dirty_ = true; }
     const std::vector<BookItem>& books() const { return books_; }
     ShelfAction handle_event(const InputEvent& ev, BookItem& selected_book);
     void render(Canvas& canvas, Display& display, bool full_refresh);
 
 private:
-    void reload();
+    void reload(bool prefer_cache = false);
     int total_pages() const;
 
     WeReadApi& api_;

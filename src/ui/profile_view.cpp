@@ -1,5 +1,6 @@
 #include "ui/profile_view.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
 
 namespace wr {
@@ -48,7 +49,6 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
     }
 
     if (ev.type == EventType::Tap) {
-        // Top bar: [< 书架] on left
         if (ev.y < 114) {
             if (ev.x < 260) return ProfileAction::BackToShelf;
             return ProfileAction::None;
@@ -57,7 +57,6 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
         const int W = view_w_;
         const int H = view_h_;
         if (confirm_logout_) {
-            // Inline confirmation buttons anchored from bottom H
             if (ev.y >= H - 290 && ev.y <= H - 140) {
                 if (ev.x < W / 2) {
                     confirm_logout_ = false;
@@ -70,13 +69,11 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
                     return ProfileAction::Logout;
                 }
             }
-            // Tap outside cancels confirmation
             confirm_logout_ = false;
             dirty_ = true;
             return ProfileAction::None;
         }
 
-        // [退出登录 / 切换账号] button anchored from bottom H
         if (ev.y >= H - 310 && ev.y <= H - 160 && ev.x >= 120 && ev.x <= W - 120) {
             confirm_logout_ = true;
             dirty_ = true;
@@ -129,20 +126,26 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
 
     int tx = ax + asize + 44;
     std::string display_name = !profile_.name.empty() ? profile_.name : "微信读书用户";
-    font_.draw_text_clipped(canvas, tx, ay + 68, W - tx - 56, display_name, 46, 0, true);
+    font_.draw_text_clipped(canvas, tx, ay + 58, W - tx - 56, display_name, 46, 0, true);
+
+    // Membership badge pill right below nickname
+    if (!profile_.member_label.empty()) {
+        int mw = font_.measure_width(profile_.member_label, 24, true);
+        int pill_w = mw + 28;
+        int pill_h = 40;
+        int py = ay + 78;
+        if (profile_.is_paying_member || profile_.is_trial_member) {
+            canvas.fill_rect(tx, py, pill_w, pill_h, 0);
+            font_.draw_text(canvas, tx + 14, py + 29, profile_.member_label, 24, 255, true);
+        } else {
+            canvas.stroke_rect(tx, py, pill_w, pill_h, 2, 80);
+            font_.draw_text(canvas, tx + 14, py + 29, profile_.member_label, 24, 60, false);
+        }
+    }
 
     std::string id_line = "账号 ID: " + (!profile_.user_vid.empty() ? profile_.user_vid : "未获取");
-    font_.draw_text_clipped(canvas, tx, ay + 122, W - tx - 56, id_line, 28, 45);
-
-    std::string meta_line;
-    if (!profile_.location.empty()) meta_line += profile_.location;
-    if (!profile_.medal_title.empty()) {
-        if (!meta_line.empty()) meta_line += "  ·  ";
-        meta_line += profile_.medal_title;
-    }
-    if (!meta_line.empty()) {
-        font_.draw_text_clipped(canvas, tx, ay + 164, W - tx - 56, meta_line, 26, 70);
-    }
+    if (!profile_.location.empty()) id_line += "  ·  " + profile_.location;
+    font_.draw_text_clipped(canvas, tx, ay + 158, W - tx - 56, id_line, 26, 50);
 
     canvas.draw_hline(56, 396, W - 112, 160);
 
@@ -197,13 +200,11 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
         font_.draw_text(canvas, (W - qw) / 2, H - 302, q, 30, 0);
 
         int btn_w = std::min(380, (W - 280) / 2);
-        // [取消]
         int c_x = 120, c_y = H - 268, c_h = 92;
         canvas.stroke_rect(c_x, c_y, btn_w, c_h, 2, 0);
         int cw = font_.measure_width("取消", 34);
         font_.draw_text(canvas, c_x + (btn_w - cw) / 2, c_y + 58, "取消", 34, 0);
 
-        // [确认退出]
         int ok_x = W - 120 - btn_w, ok_y = H - 268, ok_h = 92;
         canvas.fill_rect(ok_x, ok_y, btn_w, ok_h, 0);
         int okw = font_.measure_width("确认退出", 34, true);

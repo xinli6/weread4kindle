@@ -18,7 +18,8 @@ bool probe_image_size(const std::string& path, int& out_w, int& out_h) {
 }
 
 bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& out,
-                     ImageFitMode fit, int rotate_deg, bool allow_upscale) {
+                     ImageFitMode fit, int rotate_deg, bool allow_upscale,
+                     bool enhance_contrast) {
     int sw = 0, sh = 0, comp = 0;
     unsigned char* raw = stbi_load(path.c_str(), &sw, &sh, &comp, 1);
     if (!raw || sw <= 0 || sh <= 0) {
@@ -50,6 +51,13 @@ bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& o
         int64_t used_h16 = step16 * dh;
         src_x0_fp = ((static_cast<int64_t>(eff_sw) << 16) - used_w16) / 2;
         src_y0_fp = ((static_cast<int64_t>(eff_sh) << 16) - used_h16) / 2;
+    } else if (fit == ImageFitMode::FitWidth) {
+        double scale = static_cast<double>(max_w) / eff_sw;
+        if (!allow_upscale && scale > 2.0) scale = 2.0;
+        dw = std::max(1, static_cast<int>(std::round(eff_sw * scale)));
+        dh = std::clamp(static_cast<int>(std::round(eff_sh * scale)), 1, 12000);
+        step_x_fp = (static_cast<int64_t>(eff_sw) << 16) / dw;
+        step_y_fp = (static_cast<int64_t>(eff_sh) << 16) / dh;
     } else {
         double scale = std::min(static_cast<double>(max_w) / eff_sw, static_cast<double>(max_h) / eff_sh);
         if (!allow_upscale && scale > 2.0) scale = 2.0;
@@ -100,8 +108,35 @@ bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& o
     }
     stbi_image_free(raw);
 
-    // Subtle integer unsharp mask (strength 3/8) for covers so typography stays crisp on 300PPI E-Ink
-    if (fit == ImageFitMode::Cover && dw >= 3 && dh >= 3) {
+    // Optional high-contrast E-Ink enhancement: auto-level stretch (2%..97%) + crisp darkening S-curve + unsharp mask
+    if (enhance_contrast && !buf.empty()) {
+        int hist[256] = {};
+        for (int16_t v : buf) hist[std::clamp(static_cast<int>(v), 0, 255)]++;
+        int total = static_cast<int>(buf.size());
+        int lo_target = total * 2 / 100;
+        int hi_target = total * 97 / 100;
+        int p_lo = 0, p_hi = 255, acc = 0;
+        for (int i = 0; i < 256; ++i) {
+            acc += hist[i];
+            if (acc >= lo_target) { p_lo = i; break; }
+        }
+        acc = 0;
+        for (int i = 0; i < 256; ++i) {
+            acc += hist[i];
+            if (acc >= hi_target) { p_hi = i; break; }
+        }
+        int span = std::max(16, p_hi - p_lo);
+        for (int16_t& v : buf) {
+            int s = (std::clamp(static_cast<int>(v), p_lo, p_hi) - p_lo) * 255 / span;
+            // Boost contrast & slightly darken midtones so faint lines/labels pop on E-Ink
+            int c = ((s - 128) * 145) / 100 + 114;
+            v = static_cast<int16_t>(std::clamp(c, 0, 255));
+        }
+    }
+
+    // Subtle integer unsharp mask (strength 3/8 for covers, 1/2 for enhanced contrast) so lines/type stay crisp
+    if ((fit == ImageFitMode::Cover || enhance_contrast) && dw >= 3 && dh >= 3) {
+        int num = enhance_contrast ? 4 : 3;
         std::vector<int16_t> sharp = buf;
         for (int y = 1; y < dh - 1; ++y) {
             const int16_t* prev = buf.data() + static_cast<size_t>(y - 1) * dw;
@@ -110,7 +145,7 @@ bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& o
             int16_t* dst = sharp.data() + static_cast<size_t>(y) * dw;
             for (int x = 1; x < dw - 1; ++x) {
                 int blur = (prev[x] + next[x] + curr[x - 1] + curr[x + 1]) >> 2;
-                int val = curr[x] + (((curr[x] - blur) * 3) >> 3);
+                int val = curr[x] + (((curr[x] - blur) * num) >> 3);
                 dst[x] = static_cast<int16_t>(std::clamp(val, 0, 255));
             }
         }
