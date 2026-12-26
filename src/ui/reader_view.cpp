@@ -44,6 +44,17 @@ bool ReaderView::open_book(const BookItem& book) {
     has_jump_back_ = false;
     jump_back_chapter_ = 0;
     jump_back_page_ = 0;
+    page_chars_.clear();
+    page_plain_text_.clear();
+    page_chars_chapter_ = -1;
+    page_chars_page_ = -1;
+    sel_active_ = false;
+    sel_dragging_ = false;
+    sel_menu_open_ = false;
+    sel_fast_drag_dirty_ = false;
+    sel_anchor_ = -1;
+    sel_end_ = -1;
+    sel_prev_end_ = -1;
     pending_font_download_idx_ = -1;
     turns_since_full_ = 0;
     last_rendered_dl_done_ = -1;
@@ -124,6 +135,9 @@ bool ReaderView::open_book(const BookItem& book) {
         return false;
     }
 
+    // Load existing highlights/notes so underlines render right inside the book text
+    load_book_notes(false);
+
     const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
     std::string snippet = pages_.empty() || pages_[cur_page_].lines.empty() ? "" : pages_[cur_page_].lines[0].text;
     sync_.start_reading(book_.book_id, ch.chapter_uid, ch.chapter_idx, target_offset, book_.progress_pct, snippet);
@@ -197,6 +211,7 @@ void ReaderView::repaginate_current() {
     const std::string& title = (cur_chapter_pos_ < static_cast<int>(chapters_.size()))
         ? chapters_[static_cast<size_t>(cur_chapter_pos_)].title : "";
     pages_ = Paginator::paginate_blocks(title, cur_blocks_, font_, m);
+    page_chars_chapter_ = -1;
     if (cur_page_ >= static_cast<int>(pages_.size())) {
         cur_page_ = std::max(0, static_cast<int>(pages_.size()) - 1);
     }
@@ -519,6 +534,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
                         load_book_notes(true);
                         dirty_ = true;
+                    } else if (ev.x >= x_mode - 8 && ev.x < x_cur - 8) {
+                        notes_sort_by_time_ = !notes_sort_by_time_;
+                        sort_book_notes();
+                        notes_page_ = 0;
+                        dirty_ = true;
                     }
                 } else {
                     if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
@@ -836,7 +856,227 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 6. Normal Reading Mode ----
+    // ---- 5c. Write Thought Composer Overlay ----
+    if (panel_ == PanelMode::WriteThought) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int kb_top = H - 628;
+        if (ev.type == EventType::MenuToggle) {
+            panel_ = PanelMode::None;
+            turns_since_full_ = cfg_.full_refresh_every;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap) {
+            if (ev.y < 116) {
+                if (ev.x < 196) {
+                    panel_ = PanelMode::None;
+                    turns_since_full_ = cfg_.full_refresh_every;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                }
+                if (ev.x > W - 192) {
+                    submit_thought();
+                    return ReaderAction::None;
+                }
+                return ReaderAction::None;
+            }
+            if (ev.y >= kb_top) {
+                handle_thought_keyboard_tap(ev.x, ev.y);
+                return ReaderAction::None;
+            }
+        }
+        return ReaderAction::None;
+    }
+
+    // ---- 5c. In-Text Tapped Highlight / Thought Detail Popover ----
+    if (panel_ == PanelMode::NoteDetail) {
+        const int W = display_.width();
+        const int H = display_.height();
+        if (ev.type == EventType::MenuToggle || ev.type == EventType::Quit) {
+            panel_ = PanelMode::None;
+            active_note_idx_ = -1;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap) {
+            int cw = W - 96;
+            int ch = std::min(H - 200, 740);
+            int cx = (W - cw) / 2;
+            int cy = (H - ch) / 2;
+            // Tap outside card closes it
+            if (ev.x < cx || ev.x > cx + cw || ev.y < cy || ev.y > cy + ch) {
+                panel_ = PanelMode::None;
+                active_note_idx_ = -1;
+                dirty_ = true;
+                return ReaderAction::None;
+            }
+            // Bottom action buttons (within last 104px of card)
+            if (ev.y >= cy + ch - 104 && active_note_idx_ >= 0 &&
+                active_note_idx_ < static_cast<int>(notes_.size())) {
+                const auto note = notes_[static_cast<size_t>(active_note_idx_)];
+                bool can_delete = !note.bookmark_id.empty();
+                int cols = can_delete ? 3 : 2;
+                int col = std::clamp((ev.x - cx) * cols / std::max(1, cw), 0, cols - 1);
+                if (col == 0) {
+                    // [写想法] / [追加想法]
+                    active_note_idx_ = -1;
+                    int rs = std::max(0, note.range_start);
+                    open_write_thought(note.mark_text, rs, rs + std::max(1, static_cast<int>(note.mark_text.size() / 3)));
+                    return ReaderAction::None;
+                } else if (can_delete && col == 1) {
+                    // [删除划线] or [删除想法]
+                    if (note.thought.empty()) {
+                        api_.remove_bookmark(note.bookmark_id);
+                        toast_msg_ = "已删除划线";
+                    } else {
+                        api_.remove_review(note.bookmark_id);
+                        toast_msg_ = "已删除想法";
+                    }
+                    notes_.erase(notes_.begin() + active_note_idx_);
+                    api_.save_book_notes(book_.book_id, notes_);
+                    active_note_idx_ = -1;
+                    panel_ = PanelMode::None;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                } else {
+                    // [关闭]
+                    panel_ = PanelMode::None;
+                    active_note_idx_ = -1;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                }
+            }
+        }
+        return ReaderAction::None;
+    }
+
+    // ---- 6. Normal Reading Mode (with Native-Grade Long-Press & Drag Highlighting!) ----
+    if (sel_active_) {
+        if (ev.type == EventType::DragMove && sel_dragging_) {
+            int idx = hit_test_char(ev.x, ev.y);
+            if (idx >= 0 && idx != sel_end_) {
+                sel_prev_end_ = sel_end_;
+                sel_end_ = idx;
+                sel_fast_drag_dirty_ = true;
+            }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::DragEnd && sel_dragging_) {
+            int idx = hit_test_char(ev.x, ev.y);
+            if (idx >= 0) sel_end_ = idx;
+            sel_dragging_ = false;
+            sel_menu_open_ = true;
+            sel_fast_drag_dirty_ = false;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap && sel_menu_open_) {
+            Rect mr = selection_menu_rect();
+            if (ev.x >= mr.x && ev.x <= mr.x + mr.w && ev.y >= mr.y && ev.y <= mr.y + mr.h) {
+                int col = std::clamp((ev.x - mr.x) * 4 / std::max(1, mr.w), 0, 3);
+                int overlap_idx = find_overlapping_note_idx();
+                int sb = 0, eb = 0;
+                std::string sel_txt = selected_plain_text(sb, eb);
+                auto count_utf8_chars = [](const std::string& s, size_t max_bytes) -> int {
+                    int n = 0;
+                    size_t lim = std::min(s.size(), max_bytes);
+                    for (size_t i = 0; i < lim; ++i) {
+                        unsigned char c = static_cast<unsigned char>(s[i]);
+                        if (c == '\x01' || c == '\x02') continue;
+                        if ((c & 0xC0) != 0x80) ++n;
+                    }
+                    return n;
+                };
+                int ch_start = 0;
+                for (int pi = 0; pi < cur_page_ && pi < static_cast<int>(pages_.size()); ++pi) {
+                    for (const auto& ln : pages_[static_cast<size_t>(pi)].lines) {
+                        ch_start += count_utf8_chars(ln.text, ln.text.size());
+                    }
+                }
+                ch_start += count_utf8_chars(page_plain_text_, static_cast<size_t>(sb));
+                int ch_end = ch_start + std::max(1, count_utf8_chars(sel_txt, sel_txt.size()));
+
+                if (col == 0) {
+                    if (overlap_idx >= 0 && overlap_idx < static_cast<int>(notes_.size())) {
+                        // [删除划线]
+                        std::string bid = notes_[static_cast<size_t>(overlap_idx)].bookmark_id;
+                        if (!bid.empty()) api_.remove_bookmark(bid);
+                        notes_.erase(notes_.begin() + overlap_idx);
+                        api_.save_book_notes(book_.book_id, notes_);
+                        toast_msg_ = "已删除划线";
+                    } else if (!sel_txt.empty() && cur_chapter_pos_ >= 0 &&
+                               cur_chapter_pos_ < static_cast<int>(chapters_.size())) {
+                        // [划线]
+                        const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
+                        std::string new_bid, err;
+                        bool synced = api_.add_bookmark(book_.book_id, ch.chapter_uid, ch.chapter_idx, book_.version,
+                                                        ch_start, ch_end, sel_txt, new_bid, &err);
+                        BookNoteItem ni;
+                        ni.bookmark_id = new_bid;
+                        ni.chapter_uid = ch.chapter_uid;
+                        ni.chapter_title = ch.title;
+                        ni.mark_text = sel_txt;
+                        ni.range_start = ch_start;
+                        ni.create_time = now;
+                        notes_.push_back(std::move(ni));
+                        sort_book_notes();
+                        api_.save_book_notes(book_.book_id, notes_);
+                        toast_msg_ = synced ? "已划线并同步" : "已本地保存划线";
+                    }
+                    sel_active_ = false;
+                    sel_menu_open_ = false;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                } else if (col == 1 && !sel_txt.empty()) {
+                    // [写想法]
+                    sel_active_ = false;
+                    sel_menu_open_ = false;
+                    open_write_thought(sel_txt, ch_start, ch_end);
+                    return ReaderAction::None;
+                } else if (col == 2 && !sel_txt.empty()) {
+                    // [搜本书]: instant search selected word/phrase across the whole book!
+                    sel_active_ = false;
+                    sel_menu_open_ = false;
+                    open_book_search();
+                    bs_query_ = sel_txt;
+                    run_book_search(true);
+                    return ReaderAction::None;
+                }
+            }
+            // Tap [取消] or anywhere outside selection menu -> cancel selection
+            sel_active_ = false;
+            sel_dragging_ = false;
+            sel_menu_open_ = false;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        // Any other key/swipe cancels selection cleanly
+        if (ev.type != EventType::None) {
+            sel_active_ = false;
+            sel_dragging_ = false;
+            sel_menu_open_ = false;
+            dirty_ = true;
+        }
+        return ReaderAction::None;
+    }
+
+    if (ev.type == EventType::LongPress) {
+        build_page_char_boxes();
+        int idx = hit_test_char(ev.x, ev.y);
+        if (idx >= 0) {
+            sel_active_ = true;
+            sel_dragging_ = true;
+            sel_menu_open_ = false;
+            sel_anchor_ = idx;
+            // Highlight 2 chars initially so user gets clear instant feedback under finger
+            sel_end_ = std::min(idx + 1, static_cast<int>(page_chars_.size()) - 1);
+            sel_prev_end_ = sel_end_;
+            sel_fast_drag_dirty_ = true;
+        }
+        return ReaderAction::None;
+    }
+
     bool go_next = (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft);
     bool go_prev = (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight);
 
@@ -894,6 +1134,27 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     dirty_ = true;
                     return ReaderAction::None;
                 }
+            }
+        }
+        // Check if user tapped directly on a saved highlight / thought underline
+        if (!page_note_boxes_.empty()) {
+            int hit_note = -1;
+            for (const auto& nb : page_note_boxes_) {
+                if (ev.x >= nb.x0 - 6 && ev.x <= nb.x1 + 6 &&
+                    ev.y >= nb.y0 - 4 && ev.y <= nb.y1 + 8) {
+                    if (nb.note_idx >= 0 && nb.note_idx < static_cast<int>(notes_.size())) {
+                        // Prefer a note that has a thought attached if multiple overlap
+                        if (hit_note < 0 || !notes_[static_cast<size_t>(nb.note_idx)].thought.empty()) {
+                            hit_note = nb.note_idx;
+                        }
+                    }
+                }
+            }
+            if (hit_note >= 0) {
+                active_note_idx_ = hit_note;
+                panel_ = PanelMode::NoteDetail;
+                dirty_ = true;
+                return ReaderAction::None;
             }
         }
         int third = display_.width() / 3;
@@ -975,6 +1236,35 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
+    // Ultra-fast DU / A2 sub-rectangle refresh while dragging text selection (~80ms, zero full-screen flash!)
+    if (sel_fast_drag_dirty_ && sel_active_ && !pages_.empty() && panel_ == PanelMode::None) {
+        sel_fast_drag_dirty_ = false;
+        build_page_char_boxes();
+        if (!page_chars_.empty() && sel_anchor_ >= 0 && sel_end_ >= 0) {
+            int lo = std::clamp(std::min({sel_anchor_, sel_end_, sel_prev_end_ >= 0 ? sel_prev_end_ : sel_end_}),
+                                0, static_cast<int>(page_chars_.size()) - 1);
+            int hi = std::clamp(std::max({sel_anchor_, sel_end_, sel_prev_end_ >= 0 ? sel_prev_end_ : sel_end_}),
+                                0, static_cast<int>(page_chars_.size()) - 1);
+            int y_min = std::max(70, page_chars_[static_cast<size_t>(lo)].y_top - 10);
+            int y_max = std::min(canvas.height() - 64, page_chars_[static_cast<size_t>(hi)].y_base + 18);
+            Rect dirty_r{cfg_.margin_x - 8, y_min,
+                         std::max(1, canvas.width() - (cfg_.margin_x - 8) * 2),
+                         std::max(1, y_max - y_min)};
+            // Repaint ONLY the affected lines cleanly into canvas and push via FastPartial (DU/A2)
+            canvas.fill_rect(dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h, 255);
+            draw_page_highlights_and_selection(canvas, true);
+            const PageLayout& pg = pages_[static_cast<size_t>(cur_page_)];
+            for (const auto& line : pg.lines) {
+                if (line.y_baseline + 16 < dirty_r.y || line.y_baseline - line.font_size - 8 > dirty_r.y + dirty_r.h) {
+                    continue;
+                }
+                font_.draw_text(canvas, line.x_offset, line.y_baseline, line.text, line.font_size, 0, line.is_heading);
+            }
+            display_.present(canvas.data(), RefreshMode::FastPartial, &dirty_r);
+        }
+        return;
+    }
+
     if (!dirty_ && !force_full_refresh) return;
     dirty_ = false;
     footer_dirty_ = false;
@@ -997,6 +1287,12 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
 
     if (panel_ == PanelMode::BookSearch) {
         render_book_search(canvas);
+        display_.present(canvas.data(), RefreshMode::QualityPartial);
+        return;
+    }
+
+    if (panel_ == PanelMode::WriteThought) {
+        render_write_thought(canvas);
         display_.present(canvas.data(), RefreshMode::QualityPartial);
         return;
     }
@@ -1028,8 +1324,13 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                 font_.draw_text(canvas, img.x + (img.max_w - pw) / 2, img.y + 72, ph, 22, 130);
             }
         }
+        build_page_char_boxes();
+        draw_page_highlights_and_selection(canvas, false);
         for (const auto& line : pg.lines) {
             font_.draw_text(canvas, line.x_offset, line.y_baseline, line.text, line.font_size, 0, line.is_heading);
+        }
+        if (sel_active_ && sel_menu_open_) {
+            draw_selection_menu(canvas);
         }
     }
 
@@ -1078,6 +1379,8 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_font_panel(canvas);
     } else if (panel_ == PanelMode::Brightness) {
         render_brightness_panel(canvas);
+    } else if (panel_ == PanelMode::NoteDetail) {
+        render_note_detail_panel(canvas);
     }
 
     bool do_full = force_full_refresh || (has_images && panel_ == PanelMode::None) ||
@@ -1391,8 +1694,9 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     int x_cur   = x_close - 14 - 124;
     int x_mode  = x_cur - 14 - 156;
     if (toc_show_notes_) {
-        draw_hdr_btn(x_cur,   124, "刷新", false);
-        draw_hdr_btn(x_close,  96, "关闭", false);
+        draw_hdr_btn(x_mode, 156, notes_sort_by_time_ ? "按时间" : "按章节", notes_sort_by_time_);
+        draw_hdr_btn(x_cur,  124, "刷新", false);
+        draw_hdr_btn(x_close, 96, "关闭", false);
     } else {
         if (has_hier) {
             draw_hdr_btn(x_mode, 156, toc_top_only_ ? "展开全部" : "只看一级", toc_top_only_);
@@ -1862,6 +2166,31 @@ void ReaderView::jump_to_search_hit(const BookSearchHit& hit) {
     dirty_ = true;
 }
 
+void ReaderView::sort_book_notes() {
+    if (notes_sort_by_time_) {
+        // Newest first (by creation time descending)
+        std::sort(notes_.begin(), notes_.end(), [](const BookNoteItem& a, const BookNoteItem& b) {
+            if (a.create_time != b.create_time) return a.create_time > b.create_time;
+            return a.chapter_uid < b.chapter_uid;
+        });
+        return;
+    }
+    // Strict book order: chapter order -> in-chapter range_start -> create_time ascending
+    std::map<int, int> ch_order;
+    for (size_t i = 0; i < chapters_.size(); ++i) {
+        ch_order[chapters_[i].chapter_uid] = static_cast<int>(i);
+    }
+    std::sort(notes_.begin(), notes_.end(), [&](const BookNoteItem& a, const BookNoteItem& b) {
+        int oa = ch_order.count(a.chapter_uid) ? ch_order[a.chapter_uid] : 999999;
+        int ob = ch_order.count(b.chapter_uid) ? ch_order[b.chapter_uid] : 999999;
+        if (oa != ob) return oa < ob;
+        if (a.range_start >= 0 && b.range_start >= 0 && a.range_start != b.range_start) {
+            return a.range_start < b.range_start;
+        }
+        return a.create_time < b.create_time;
+    });
+}
+
 void ReaderView::load_book_notes(bool force_reload) {
     if (notes_loaded_ && !force_reload) return;
     notes_status_.clear();
@@ -1869,6 +2198,7 @@ void ReaderView::load_book_notes(bool force_reload) {
     std::string err;
     if (api_.fetch_book_notes(book_.book_id, chapters_, notes_, &err)) {
         notes_loaded_ = true;
+        sort_book_notes();
         if (notes_.empty()) notes_status_ = "本书暂无个人划线或笔记";
     } else {
         notes_status_ = err.empty() ? "笔记加载失败" : err;
@@ -1887,6 +2217,616 @@ void ReaderView::jump_to_note(const BookNoteItem& note) {
         h.keyword = note.mark_text.substr(0, p);
     }
     jump_to_search_hit(h);
+}
+
+void ReaderView::build_page_char_boxes() {
+    if (pages_.empty() || cur_page_ < 0 || cur_page_ >= static_cast<int>(pages_.size())) {
+        page_chars_.clear();
+        page_plain_text_.clear();
+        return;
+    }
+    if (page_chars_chapter_ == cur_chapter_pos_ && page_chars_page_ == cur_page_ && !page_chars_.empty()) {
+        return;
+    }
+    page_chars_.clear();
+    page_plain_text_.clear();
+    page_chars_chapter_ = cur_chapter_pos_;
+    page_chars_page_ = cur_page_;
+
+    const PageLayout& pg = pages_[static_cast<size_t>(cur_page_)];
+    for (int li = 0; li < static_cast<int>(pg.lines.size()); ++li) {
+        const auto& ln = pg.lines[static_cast<size_t>(li)];
+        int pen_x = ln.x_offset;
+        bool cur_bold = ln.is_heading;
+        size_t pos = 0;
+        while (pos < ln.text.size()) {
+            size_t prev = pos;
+            uint32_t cp = utf8_next(ln.text, pos);
+            if (cp == 0) break;
+            if (cp == kStyleBoldOn)  { cur_bold = true; continue; }
+            if (cp == kStyleBoldOff) { cur_bold = false; continue; }
+            int adv = font_.get_glyph(cp, ln.font_size, cur_bold).advance_x;
+            PageCharBox box;
+            box.line_idx = li;
+            box.x0 = pen_x;
+            box.x1 = pen_x + std::max(4, adv);
+            box.y_top = ln.y_baseline - ln.font_size;
+            box.y_base = ln.y_baseline;
+            box.byte_pos = page_plain_text_.size();
+            box.byte_len = pos - prev;
+            page_plain_text_.append(ln.text, prev, pos - prev);
+            page_chars_.push_back(box);
+            pen_x += adv;
+        }
+    }
+}
+
+int ReaderView::hit_test_char(int x, int y) const {
+    if (page_chars_.empty()) return -1;
+    int best = -1;
+    int best_dist = 100000000;
+    for (int i = 0; i < static_cast<int>(page_chars_.size()); ++i) {
+        const auto& b = page_chars_[static_cast<size_t>(i)];
+        int cy = (b.y_top + b.y_base) / 2;
+        int cx = (b.x0 + b.x1) / 2;
+        int dy = std::abs(y - cy);
+        int dx = std::abs(x - cx);
+        // Weight vertical distance strongly so dragging snaps cleanly to the line under the finger
+        int dist = dy * 4 + dx;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = i;
+        }
+    }
+    return best;
+}
+
+std::string ReaderView::selected_plain_text(int& out_start_byte, int& out_end_byte) const {
+    out_start_byte = 0;
+    out_end_byte = 0;
+    if (page_chars_.empty() || sel_anchor_ < 0 || sel_end_ < 0) return "";
+    int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+    int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+    size_t sb = page_chars_[static_cast<size_t>(lo)].byte_pos;
+    size_t eb = page_chars_[static_cast<size_t>(hi)].byte_pos + page_chars_[static_cast<size_t>(hi)].byte_len;
+    if (eb > page_plain_text_.size() || eb <= sb) return "";
+    out_start_byte = static_cast<int>(sb);
+    out_end_byte = static_cast<int>(eb);
+    return page_plain_text_.substr(sb, eb - sb);
+}
+
+int ReaderView::find_overlapping_note_idx() const {
+    if (cur_chapter_pos_ < 0 || cur_chapter_pos_ >= static_cast<int>(chapters_.size())) return -1;
+    int cur_uid = chapters_[static_cast<size_t>(cur_chapter_pos_)].chapter_uid;
+    int sb = 0, eb = 0;
+    std::string sel = selected_plain_text(sb, eb);
+    if (sel.empty()) return -1;
+    for (int i = 0; i < static_cast<int>(notes_.size()); ++i) {
+        const auto& n = notes_[static_cast<size_t>(i)];
+        if (n.chapter_uid != cur_uid || n.mark_text.empty()) continue;
+        if (n.mark_text.find(sel) != std::string::npos || sel.find(n.mark_text) != std::string::npos) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void ReaderView::draw_page_highlights_and_selection(Canvas& canvas, bool for_drag_only) {
+    if (page_chars_.empty()) return;
+    if (!for_drag_only) page_note_boxes_.clear();
+
+    auto draw_span = [&](size_t byte_start, size_t byte_end, bool is_selection, int note_idx, bool has_thought) {
+        int cur_line = -1;
+        int run_x0 = 0, run_x1 = 0, run_y_top = 0, run_y_base = 0;
+        auto flush_run = [&]() {
+            if (cur_line < 0 || run_x1 <= run_x0) return;
+            if (is_selection) {
+                if (!for_drag_only) {
+                    canvas.fill_rect(run_x0, run_y_top - 4, run_x1 - run_x0, run_y_base - run_y_top + 12, 222);
+                }
+                canvas.fill_rect(run_x0, run_y_base + 5, run_x1 - run_x0, 5, 0);
+            } else {
+                // Crisp WeRead-style underline; double underline when a thought is attached!
+                if (has_thought) {
+                    canvas.fill_rect(run_x0, run_y_base + 5, run_x1 - run_x0, 3, 0);
+                    canvas.fill_rect(run_x0, run_y_base + 11, run_x1 - run_x0, 2, 60);
+                } else {
+                    canvas.fill_rect(run_x0, run_y_base + 7, run_x1 - run_x0, 3, 35);
+                }
+                if (!for_drag_only && note_idx >= 0) {
+                    page_note_boxes_.push_back(PageNoteBox{note_idx, run_x0, run_y_top - 4, run_x1, run_y_base + 12});
+                }
+            }
+            cur_line = -1;
+        };
+        for (const auto& b : page_chars_) {
+            if (b.byte_pos + b.byte_len <= byte_start || b.byte_pos >= byte_end) continue;
+            if (b.line_idx != cur_line) {
+                flush_run();
+                cur_line = b.line_idx;
+                run_x0 = b.x0;
+                run_x1 = b.x1;
+                run_y_top = b.y_top;
+                run_y_base = b.y_base;
+            } else {
+                run_x1 = b.x1;
+            }
+        }
+        flush_run();
+    };
+
+    // 1. Saved highlights for current chapter
+    if (cur_chapter_pos_ >= 0 && cur_chapter_pos_ < static_cast<int>(chapters_.size())) {
+        int cur_uid = chapters_[static_cast<size_t>(cur_chapter_pos_)].chapter_uid;
+        for (int ni = 0; ni < static_cast<int>(notes_.size()); ++ni) {
+            const auto& n = notes_[static_cast<size_t>(ni)];
+            if (n.chapter_uid != cur_uid || n.mark_text.size() < 3) continue;
+            bool has_th = !n.thought.empty();
+            size_t found = page_plain_text_.find(n.mark_text);
+            if (found != std::string::npos) {
+                draw_span(found, found + n.mark_text.size(), false, ni, has_th);
+            } else {
+                // Also match prefix/suffix if highlight spans across page boundary
+                size_t probe_len = std::min<size_t>(n.mark_text.size(), 24);
+                while (probe_len < n.mark_text.size() &&
+                       (static_cast<unsigned char>(n.mark_text[probe_len]) & 0xC0) == 0x80) ++probe_len;
+                size_t pf = page_plain_text_.find(n.mark_text.substr(0, probe_len));
+                if (pf != std::string::npos) {
+                    draw_span(pf, std::min(page_plain_text_.size(), pf + n.mark_text.size()), false, ni, has_th);
+                }
+            }
+        }
+    }
+
+    // 2. Active drag/menu selection
+    if (sel_active_ && sel_anchor_ >= 0 && sel_end_ >= 0) {
+        int sb = 0, eb = 0;
+        if (!selected_plain_text(sb, eb).empty()) {
+            draw_span(static_cast<size_t>(sb), static_cast<size_t>(eb), true, -1, false);
+            // Crisp start & end selection handle markers
+            int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+            int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+            const auto& b0 = page_chars_[static_cast<size_t>(lo)];
+            const auto& b1 = page_chars_[static_cast<size_t>(hi)];
+            canvas.fill_rect(b0.x0 - 2, b0.y_top, 4, b0.y_base - b0.y_top + 10, 0);
+            canvas.fill_rect(b1.x1 - 2, b1.y_top, 4, b1.y_base - b1.y_top + 10, 0);
+        }
+    }
+}
+
+void ReaderView::render_note_detail_panel(Canvas& canvas) {
+    if (active_note_idx_ < 0 || active_note_idx_ >= static_cast<int>(notes_.size())) return;
+    const auto& n = notes_[static_cast<size_t>(active_note_idx_)];
+    const int W = canvas.width();
+    const int H = canvas.height();
+    int cw = W - 96;
+    int ch = std::min(H - 200, 740);
+    int cx = (W - cw) / 2;
+    int cy = (H - ch) / 2;
+
+    // Drop shadow + crisp white card
+    canvas.fill_rect(cx + 8, cy + 8, cw, ch, 140);
+    canvas.fill_rect(cx, cy, cw, ch, 255);
+    canvas.stroke_rect(cx, cy, cw, ch, 3, 0);
+
+    // Header: 我的想法 / 我的划线 + date
+    std::string title = n.thought.empty() ? "我的划线" : "我的想法";
+    font_.draw_text(canvas, cx + 32, cy + 56, title, 34, 0, true);
+    if (n.create_time > 0) {
+        std::time_t tt = static_cast<std::time_t>(n.create_time);
+        std::tm tmb{};
+        localtime_r(&tt, &tmb);
+        char dbuf[24];
+        std::strftime(dbuf, sizeof(dbuf), "%Y-%m-%d %H:%M", &tmb);
+        std::string ds(dbuf);
+        int dw = font_.measure_width(ds, 24);
+        font_.draw_text(canvas, cx + cw - 32 - dw, cy + 52, ds, 24, 90);
+    }
+    canvas.draw_hline(cx + 28, cy + 78, cw - 56, 180);
+
+    auto draw_wrapped = [&](int x, int y_start, int max_w, const std::string& text,
+                            int px, int line_h, uint8_t color, bool bold, int max_lines) -> int {
+        int y = y_start;
+        size_t pos = 0;
+        for (int ln = 0; ln < max_lines && pos < text.size(); ++ln) {
+            size_t line_start = pos;
+            int cur_w = 0;
+            while (pos < text.size()) {
+                size_t prev = pos;
+                uint32_t cp = utf8_next(text, pos);
+                if (cp == 0) break;
+                if (cp == '\n') break;
+                int adv = font_.get_glyph(cp, px).advance_x;
+                if (cur_w + adv > max_w && prev > line_start) { pos = prev; break; }
+                cur_w += adv;
+            }
+            std::string seg = text.substr(line_start, pos - line_start);
+            while (!seg.empty() && (seg.back() == '\n' || seg.back() == '\r')) seg.pop_back();
+            if (ln == max_lines - 1 && pos < text.size()) seg += "…";
+            font_.draw_text_clipped(canvas, x, y, max_w, seg, px, color, bold);
+            y += line_h;
+        }
+        return y;
+    };
+
+    int y = cy + 124;
+    if (!n.mark_text.empty()) {
+        int q_top = y - 28;
+        int y_after = draw_wrapped(cx + 52, y, cw - 88, n.mark_text, 28, 42, 60, false,
+                                   n.thought.empty() ? 8 : 4);
+        canvas.fill_rect(cx + 32, q_top, 6, std::max(36, y_after - q_top - 10), 110);
+        y = y_after + 18;
+    }
+
+    if (!n.thought.empty()) {
+        canvas.draw_hline(cx + 32, y - 16, cw - 64, 210);
+        y += 22;
+        draw_wrapped(cx + 32, y, cw - 64, n.thought, 32, 48, 0, true, 6);
+    }
+
+    // Bottom action bar
+    int bar_y = cy + ch - 92;
+    canvas.draw_hline(cx, bar_y, cw, 0);
+    bool can_delete = !n.bookmark_id.empty();
+    int cols = can_delete ? 3 : 2;
+    int bw = cw / cols;
+    std::string del_lbl = n.thought.empty() ? "删除划线" : "删除想法";
+    std::string labels[3] = {
+        n.thought.empty() ? "写想法" : "追加想法",
+        can_delete ? del_lbl : "关闭",
+        "关闭"
+    };
+    for (int i = 0; i < cols; ++i) {
+        if (i > 0) canvas.fill_rect(cx + i * bw, bar_y + 16, 2, 60, 180);
+        int lw = font_.measure_width(labels[i], 30);
+        font_.draw_text(canvas, cx + i * bw + (bw - lw) / 2, bar_y + 56, labels[i], 30, 0, i == 0);
+    }
+}
+
+Rect ReaderView::selection_menu_rect() const {
+    const int W = display_.width();
+    const int H = display_.height();
+    const int mw = std::min(W - 60, 740);
+    const int mh = 92;
+    int mx = (W - mw) / 2;
+    int my = H / 2 - mh / 2;
+    if (!page_chars_.empty() && sel_anchor_ >= 0 && sel_end_ >= 0) {
+        int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+        int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, static_cast<int>(page_chars_.size()) - 1);
+        int top_y = page_chars_[static_cast<size_t>(lo)].y_top;
+        int bot_y = page_chars_[static_cast<size_t>(hi)].y_base + 18;
+        if (top_y - mh - 24 >= 88) my = top_y - mh - 24;
+        else if (bot_y + mh + 24 <= H - 80) my = bot_y + 24;
+        else my = H - mh - 96;
+    }
+    return {mx, my, mw, mh};
+}
+
+void ReaderView::draw_selection_menu(Canvas& canvas) {
+    Rect r = selection_menu_rect();
+    canvas.fill_rect(r.x + 6, r.y + 6, r.w, r.h, 160); // Crisp E-Ink drop shadow
+    canvas.fill_rect(r.x, r.y, r.w, r.h, 0);
+    canvas.stroke_rect(r.x, r.y, r.w, r.h, 2, 255);
+
+    bool has_overlap = (find_overlapping_note_idx() >= 0);
+    const char* labels[4] = {has_overlap ? "删除划线" : "划线", "写想法", "搜本书", "取消"};
+    int col_w = r.w / 4;
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0) canvas.fill_rect(r.x + i * col_w, r.y + 20, 2, r.h - 40, 120);
+        int tw = font_.measure_width(labels[i], 28);
+        font_.draw_text(canvas, r.x + i * col_w + (col_w - tw) / 2, r.y + 58, labels[i], 28, 255, i == 0);
+    }
+}
+
+void ReaderView::open_write_thought(const std::string& quote, int ch_start, int ch_end) {
+    if (!pinyin_.ready()) pinyin_.init(cfg_.data_dir);
+    th_quote_ = quote;
+    th_text_.clear();
+    th_raw_pinyin_.clear();
+    th_seg_pinyin_.clear();
+    th_candidates_.clear();
+    th_cand_offset_ = 0;
+    th_chinese_mode_ = true;
+    th_shift_on_ = false;
+    th_start_off_ = ch_start;
+    th_end_off_ = ch_end;
+    panel_ = PanelMode::WriteThought;
+    dirty_ = true;
+}
+
+void ReaderView::submit_thought() {
+    if (!th_raw_pinyin_.empty()) {
+        if (th_chinese_mode_ && !th_candidates_.empty()) th_text_ += th_candidates_[0];
+        else th_text_ += th_raw_pinyin_;
+        th_raw_pinyin_.clear();
+        th_seg_pinyin_.clear();
+        th_candidates_.clear();
+    }
+    if (th_text_.empty()) {
+        toast_msg_ = "请输入想法内容";
+        panel_ = PanelMode::None;
+        turns_since_full_ = cfg_.full_refresh_every;
+        dirty_ = true;
+        return;
+    }
+
+    if (cur_chapter_pos_ >= 0 && cur_chapter_pos_ < static_cast<int>(chapters_.size())) {
+        const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
+        std::string new_rid, err;
+        bool synced = api_.add_review(book_.book_id, ch.chapter_uid, book_.version,
+                                      th_start_off_, th_end_off_, th_quote_, th_text_, new_rid, &err);
+        BookNoteItem ni;
+        ni.bookmark_id = new_rid;
+        ni.chapter_uid = ch.chapter_uid;
+        ni.chapter_title = ch.title;
+        ni.mark_text = th_quote_;
+        ni.thought = th_text_;
+        ni.range_start = th_start_off_;
+        ni.create_time = static_cast<int64_t>(std::time(nullptr));
+        notes_.push_back(std::move(ni));
+        sort_book_notes();
+        api_.save_book_notes(book_.book_id, notes_);
+        toast_msg_ = synced ? "想法已发布并同步" : "想法已本地保存";
+    }
+    panel_ = PanelMode::None;
+    turns_since_full_ = cfg_.full_refresh_every;
+    dirty_ = true;
+}
+
+void ReaderView::handle_thought_keyboard_tap(int x, int y) {
+    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
+    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
+    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
+
+    auto update_py = [&]() {
+        th_cand_offset_ = 0;
+        if (th_chinese_mode_ && !th_raw_pinyin_.empty()) {
+            pinyin_.query(th_raw_pinyin_, th_seg_pinyin_, th_candidates_, 48);
+        } else {
+            th_seg_pinyin_.clear();
+            th_candidates_.clear();
+        }
+    };
+    auto pop_utf8 = [](std::string& s) {
+        if (s.empty()) return;
+        size_t i = s.size() - 1;
+        while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
+        s.erase(i);
+    };
+
+    const int W = display_.width();
+    const int H = display_.height();
+    const int kKbTop = H - 628;
+
+    if (y >= kKbTop && y < kKbTop + 104) {
+        if (th_candidates_.empty()) return;
+        if (x < 48) { th_cand_offset_ = std::max(0, th_cand_offset_ - 6); dirty_ = true; return; }
+        if (x > W - 48) {
+            if (th_cand_offset_ + 6 < static_cast<int>(th_candidates_.size())) { th_cand_offset_ += 6; dirty_ = true; }
+            return;
+        }
+        int slot = (x - 48) * 6 / std::max(1, W - 96);
+        int idx = th_cand_offset_ + std::clamp(slot, 0, 5);
+        if (idx < static_cast<int>(th_candidates_.size())) {
+            th_text_ += th_candidates_[static_cast<size_t>(idx)];
+            th_raw_pinyin_.clear();
+            th_seg_pinyin_.clear();
+            th_candidates_.clear();
+            dirty_ = true;
+        }
+        return;
+    }
+
+    if (y >= kKbTop + 108 && y < kKbTop + 494) {
+        auto push_letter = [&](char c) {
+            if (th_chinese_mode_) { th_raw_pinyin_.push_back(c); update_py(); }
+            else {
+                if (th_shift_on_ && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                th_text_.push_back(c);
+            }
+            dirty_ = true;
+        };
+        int row = (y - (kKbTop + 108)) / 128;
+        if (row == 0) {
+            push_letter(kRow0[std::clamp((x - 16) * 10 / (W - 32), 0, 9)][0]);
+        } else if (row == 1) {
+            push_letter(kRow1[std::clamp((x - 56) * 9 / (W - 112), 0, 8)][0]);
+        } else if (row == 2) {
+            int side_w = (W - 32 - 8 * 8) * 14 / 100;
+            int left_end = 16 + side_w + 4;
+            int right_start = W - 16 - side_w - 4;
+            if (x < left_end) {
+                if (th_chinese_mode_) {
+                    if (!th_raw_pinyin_.empty()) { th_text_ += th_raw_pinyin_; th_raw_pinyin_.clear(); }
+                    th_chinese_mode_ = false;
+                    th_shift_on_ = true;
+                    update_py();
+                } else {
+                    th_shift_on_ = !th_shift_on_;
+                }
+                dirty_ = true;
+            } else if (x >= right_start) {
+                if (!th_raw_pinyin_.empty()) { th_raw_pinyin_.pop_back(); update_py(); }
+                else { pop_utf8(th_text_); }
+                dirty_ = true;
+            } else {
+                int mid_w = std::max(1, right_start - left_end);
+                push_letter(kRow2[std::clamp((x - left_end) * 7 / mid_w, 0, 6)][0]);
+            }
+        }
+        return;
+    }
+
+    // Bottom action row: [中/英] [清空] [空格] [，。] [发布]
+    if (y >= kKbTop + 494) {
+        if (x < W * 18 / 100) {
+            if (!th_raw_pinyin_.empty()) { th_text_ += th_raw_pinyin_; th_raw_pinyin_.clear(); }
+            th_chinese_mode_ = !th_chinese_mode_;
+            if (th_chinese_mode_) th_shift_on_ = false;
+            update_py();
+            dirty_ = true;
+        } else if (x < W * 33 / 100) {
+            th_text_.clear();
+            th_raw_pinyin_.clear();
+            update_py();
+            dirty_ = true;
+        } else if (x < W * 63 / 100) {
+            if (th_chinese_mode_ && !th_candidates_.empty()) {
+                th_text_ += th_candidates_[0];
+                th_raw_pinyin_.clear();
+                update_py();
+            } else {
+                th_text_.push_back(' ');
+            }
+            dirty_ = true;
+        } else if (x < W * 79 / 100) {
+            if (!th_raw_pinyin_.empty() && th_chinese_mode_ && !th_candidates_.empty()) {
+                th_text_ += th_candidates_[0];
+                th_raw_pinyin_.clear();
+                update_py();
+            }
+            th_text_ += "，";
+            dirty_ = true;
+        } else {
+            submit_thought();
+        }
+    }
+}
+
+void ReaderView::render_write_thought(Canvas& canvas) {
+    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
+    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
+    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
+
+    const int W = canvas.width();
+    const int H = canvas.height();
+    const int kb_top = H - 628;
+    canvas.clear(255);
+
+    // Top bar: [‹ 取消]   写想法   [发布]
+    font_.draw_text(canvas, 40, 74, "‹ 取消", 36, 0);
+    std::string hdr = "写想法";
+    int hw = font_.measure_width(hdr, 36);
+    font_.draw_text(canvas, (W - hw) / 2, 74, hdr, 36, 0, true);
+    int btn_w = 146, btn_x = W - 40 - btn_w;
+    canvas.fill_rect(btn_x, 22, btn_w, 72, 0);
+    int pw = font_.measure_width("发布", 34);
+    font_.draw_text(canvas, btn_x + (btn_w - pw) / 2, 72, "发布", 34, 255, true);
+    canvas.fill_rect(0, 114, W, 3, 0);
+
+    // Quoted passage box
+    int y = 140;
+    canvas.fill_rect(48, y, 6, 110, 110);
+    int qmax = W - 116;
+    size_t qpos = 0;
+    for (int line_i = 0; line_i < 2 && qpos < th_quote_.size(); ++line_i) {
+        size_t ls = qpos;
+        int cw = 0;
+        while (qpos < th_quote_.size()) {
+            size_t prev = qpos;
+            uint32_t cp = utf8_next(th_quote_, qpos);
+            if (cp == 0) break;
+            int adv = font_.get_glyph(cp, 28).advance_x;
+            if (cw + adv > qmax && prev > ls) { qpos = prev; break; }
+            cw += adv;
+        }
+        font_.draw_text_clipped(canvas, 70, y + 36 + line_i * 44, qmax, th_quote_.substr(ls, qpos - ls), 28, 60);
+    }
+    y += 136;
+    canvas.draw_hline(48, y, W - 96, 190);
+    y += 28;
+
+    // Thought text input area
+    std::string body = th_text_;
+    if (!th_raw_pinyin_.empty()) body += (body.empty() ? "" : " ") + th_raw_pinyin_;
+    int box_h = std::max(140, kb_top - y - 24);
+    canvas.stroke_rect(48, y, W - 96, box_h, 2, 40);
+    if (body.empty()) {
+        font_.draw_text(canvas, 68, y + 54, "写下你的想法...", 34, 110);
+    } else {
+        std::string show = body + "|";
+        int tmax = W - 136;
+        size_t pos = 0;
+        int ty = y + 52;
+        while (pos < show.size() && ty < y + box_h - 16) {
+            size_t ls = pos;
+            int cw = 0;
+            while (pos < show.size()) {
+                size_t prev = pos;
+                uint32_t cp = utf8_next(show, pos);
+                if (cp == 0) break;
+                int adv = font_.get_glyph(cp, 34).advance_x;
+                if (cw + adv > tmax && prev > ls) { pos = prev; break; }
+                cw += adv;
+            }
+            font_.draw_text(canvas, 68, ty, show.substr(ls, pos - ls), 34, 0);
+            ty += 50;
+        }
+    }
+
+    // Built-in Google Pinyin keyboard (6 large 38px numbered candidates + Shift + fuzzy pinyin)
+    const int top = kb_top;
+    canvas.fill_rect(0, top, W, H - top, 240);
+    canvas.fill_rect(0, top, W, 3, 0);
+    canvas.fill_rect(0, top + 3, W, 96, 255);
+    font_.draw_text(canvas, 14, top + 68, "‹", 42, th_cand_offset_ > 0 ? 0 : 180);
+    font_.draw_text(canvas, W - 36, top + 68, "›", 42,
+                    th_cand_offset_ + 6 < static_cast<int>(th_candidates_.size()) ? 0 : 180);
+    int slot_w = (W - 96) / 6;
+    for (int i = 0; i < 6; ++i) {
+        size_t idx = static_cast<size_t>(th_cand_offset_ + i);
+        if (idx >= th_candidates_.size()) break;
+        int cx = 48 + i * slot_w;
+        if (i > 0) canvas.draw_vline(cx, top + 20, 62, 190);
+        std::string num = std::to_string(i + 1) + ".";
+        int nw = font_.measure_width(num, 26);
+        int cw = font_.measure_width(th_candidates_[idx], 38);
+        int sx = cx + std::max(6, (slot_w - (nw + 2 + cw)) / 2);
+        font_.draw_text(canvas, sx, top + 66, num, 26, 70);
+        font_.draw_text_clipped(canvas, sx + nw + 2, top + 68,
+                                std::max(40, cx + slot_w - (sx + nw + 2) - 4),
+                                th_candidates_[idx], 38, 0);
+    }
+    canvas.draw_hline(0, top + 100, W, 120);
+
+    auto draw_key = [&](int x, int yk, int w, int h, const std::string& lbl, int font_px,
+                        bool inverted = false, bool fn = false) {
+        uint8_t bg = inverted ? 0 : (fn ? 228 : 255);
+        uint8_t fg = inverted ? 255 : 0;
+        canvas.fill_rect(x, yk, w, h, bg);
+        canvas.stroke_rect(x, yk, w, h, 2, 0);
+        int tw = font_.measure_width(lbl, font_px);
+        font_.draw_text(canvas, x + (w - tw) / 2, yk + h / 2 + font_px * 35 / 100, lbl, font_px, fg);
+    };
+    bool show_upper = (!th_chinese_mode_ && th_shift_on_);
+    auto key_label = [&](const char* lower) -> std::string {
+        if (show_upper && lower[0] >= 'a' && lower[0] <= 'z') {
+            return std::string(1, static_cast<char>(lower[0] - 'a' + 'A'));
+        }
+        return std::string(lower);
+    };
+
+    int kw0 = (W - 32 - 9 * 8) / 10;
+    for (int i = 0; i < 10; ++i) draw_key(16 + i * (kw0 + 8), top + 114, kw0, 114, key_label(kRow0[i]), 44);
+    int kw1 = (W - 112 - 8 * 8) / 9;
+    for (int i = 0; i < 9; ++i) draw_key(56 + i * (kw1 + 8), top + 242, kw1, 114, key_label(kRow1[i]), 44);
+    int side_w = (W - 32 - 8 * 8) * 14 / 100;
+    int kw2 = (W - 32 - 2 * side_w - 8 * 8) / 7;
+    draw_key(16, top + 370, side_w, 114, "大写", 34, show_upper, true);
+    int r2_x = 16 + side_w + 8;
+    for (int i = 0; i < 7; ++i) draw_key(r2_x + i * (kw2 + 8), top + 370, kw2, 114, key_label(kRow2[i]), 44);
+    int bk_x = r2_x + 7 * (kw2 + 8);
+    draw_key(bk_x, top + 370, W - 16 - bk_x, 114, "退格", 34, false, true);
+
+    int by = top + 498;
+    int b0 = W * 16 / 100, b1 = W * 14 / 100, b2 = W * 30 / 100, b3 = W * 15 / 100;
+    int x0 = 16, x1 = x0 + b0 + 10, x2 = x1 + b1 + 10, x3 = x2 + b2 + 10, x4 = x3 + b3 + 10;
+    int b4 = W - 16 - x4;
+    draw_key(x0, by, b0, 114, th_chinese_mode_ ? "中/英" : "英/中", 36, false, true);
+    draw_key(x1, by, b1, 114, "清空", 36, false, true);
+    draw_key(x2, by, b2, 114, "空格", 36, false, false);
+    draw_key(x3, by, b3, 114, "，", 40, false, true);
+    draw_key(x4, by, b4, 114, "发布", 36, true, true);
 }
 
 void ReaderView::render_book_search(Canvas& canvas) {

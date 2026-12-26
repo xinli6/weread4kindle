@@ -10,7 +10,8 @@ namespace wr {
 std::string md5_hex(const std::string& data);
 std::string sha256_hex(const std::string& data);
 
-// Base64 decode helper (supports standard & URL-safe Base64)
+// Base64 encode/decode helpers
+std::string base64_encode(const std::string& in);
 std::string base64_decode(const std::string& in);
 
 // Percent-encode (RFC 3986, space -> %20) and sorted query builder

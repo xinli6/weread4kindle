@@ -16,6 +16,7 @@ struct BookItem {
     std::string author;
     std::string cover_url;
     std::string format;      // "epub" or "txt"
+    int64_t version = 0;     // Book version (required by addBookmark / review/add)
     int progress_pct = 0;    // 0..100
     int chapter_uid = 0;
     int chapter_idx = 0;
@@ -71,10 +72,12 @@ struct BookSearchHit {
 };
 
 struct BookNoteItem {
+    std::string bookmark_id; // WeRead bookmarkId (for deletion/sync)
     int chapter_uid = 0;
     std::string chapter_title;
     std::string mark_text;   // Highlighted passage from the book
     std::string thought;     // User's personal note/comment (empty for pure highlight)
+    int range_start = -1;    // Character offset within chapter (from WeRead "range", -1 if unknown)
     int64_t create_time = 0;
 };
 
@@ -138,6 +141,16 @@ public:
                         std::string* err = nullptr);
     bool fetch_book_notes(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
                           std::vector<BookNoteItem>& out, std::string* err = nullptr);
+    void save_book_notes(const std::string& book_id, const std::vector<BookNoteItem>& notes) const;
+    bool add_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
+                      int start_offset, int end_offset, const std::string& mark_text,
+                      std::string& out_bookmark_id, std::string* err = nullptr);
+    bool add_review(const std::string& book_id, int chapter_uid, int64_t book_version,
+                    int start_offset, int end_offset, const std::string& abstract_text,
+                    const std::string& thought_text, std::string& out_review_id,
+                    std::string* err = nullptr);
+    bool remove_bookmark(const std::string& bookmark_id, std::string* err = nullptr);
+    bool remove_review(const std::string& review_id, std::string* err = nullptr);
     bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
 
     // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally

@@ -45,6 +45,8 @@ private:
         Brightness,    // Official half-screen frontlight control
         Toc,           // Chapter list
         BookSearch,    // In-book full-text instant search
+        WriteThought,  // Compose & publish personal thought on selected passage
+        NoteDetail,    // Popover card viewing a tapped highlight / thought in-text
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
 
@@ -64,7 +66,13 @@ private:
     void render_brightness_panel(Canvas& canvas);
     void render_toc_overlay(Canvas& canvas);
     void render_book_search(Canvas& canvas);
+    void render_write_thought(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
+
+    // Write Thought composer helpers
+    void open_write_thought(const std::string& quote, int ch_start, int ch_end);
+    void handle_thought_keyboard_tap(int x, int y);
+    void submit_thought();
 
     // In-book search helpers
     void open_book_search();
@@ -73,7 +81,25 @@ private:
     void handle_bs_keyboard_tap(int x, int y);
     void jump_to_search_hit(const BookSearchHit& hit);
     void load_book_notes(bool force_reload = false);
+    void sort_book_notes();
     void jump_to_note(const BookNoteItem& note);
+
+    // Native-grade text selection & highlighting helpers
+    struct PageCharBox {
+        int line_idx = 0;
+        int x0 = 0, x1 = 0;
+        int y_top = 0, y_base = 0;
+        size_t byte_pos = 0;
+        size_t byte_len = 0;
+    };
+    void build_page_char_boxes();
+    int hit_test_char(int x, int y) const;
+    std::string selected_plain_text(int& out_start_byte, int& out_end_byte) const;
+    int find_overlapping_note_idx() const;
+    void draw_page_highlights_and_selection(Canvas& canvas, bool for_drag_only = false);
+    void draw_selection_menu(Canvas& canvas);
+    void render_note_detail_panel(Canvas& canvas);
+    Rect selection_menu_rect() const;
 
     // Hierarchical TOC helpers
     int toc_min_level() const;
@@ -115,6 +141,7 @@ private:
 
     // My Book Notes (highlights + thoughts) inside TOC overlay
     bool toc_show_notes_ = false;
+    bool notes_sort_by_time_ = false;
     std::vector<BookNoteItem> notes_;
     bool notes_loaded_ = false;
     int notes_page_ = 0;
@@ -137,6 +164,37 @@ private:
     bool has_jump_back_ = false;
     int jump_back_chapter_ = 0;
     int jump_back_page_ = 0;
+
+    // Text selection & highlighting state
+    struct PageNoteBox {
+        int note_idx = -1;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    };
+    std::vector<PageCharBox> page_chars_;
+    std::vector<PageNoteBox> page_note_boxes_;
+    int active_note_idx_ = -1;
+    std::string page_plain_text_;
+    int page_chars_chapter_ = -1;
+    int page_chars_page_ = -1;
+    bool sel_active_ = false;
+    bool sel_dragging_ = false;
+    bool sel_menu_open_ = false;
+    bool sel_fast_drag_dirty_ = false;
+    int sel_anchor_ = -1;
+    int sel_end_ = -1;
+    int sel_prev_end_ = -1;
+
+    // Write Thought composer state
+    std::string th_quote_;
+    std::string th_text_;
+    std::string th_raw_pinyin_;
+    std::string th_seg_pinyin_;
+    std::vector<std::string> th_candidates_;
+    int th_cand_offset_ = 0;
+    bool th_chinese_mode_ = true;
+    bool th_shift_on_ = false;
+    int th_start_off_ = 0;
+    int th_end_off_ = 0;
     int turns_since_full_ = 0;
     bool dirty_ = true;
     bool footer_dirty_ = false;

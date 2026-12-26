@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <vector>
 
 namespace wr {
 
@@ -190,6 +191,13 @@ public:
             return false;
         }
 
+        // Snapshot pre-launch Kindle Home framebuffer so shutdown() restores it cleanly
+        size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
+        size_t visible_bytes = static_cast<size_t>(height_) * stride_;
+        if (y_base + visible_bytes <= fb_size_) {
+            saved_fb_.assign(fb_mem_ + y_base, fb_mem_ + y_base + visible_bytes);
+        }
+
         log_info("KindleDisplay",
                  "Initialized /dev/fb0: " + std::to_string(width_) + "x" + std::to_string(height_) +
                  " bpp=" + std::to_string(bpp_) + " stride=" + std::to_string(stride_) +
@@ -198,6 +206,14 @@ public:
     }
 
     void shutdown() override {
+        if (fb_mem_ && !saved_fb_.empty()) {
+            size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
+            if (y_base + saved_fb_.size() <= fb_size_) {
+                std::memcpy(fb_mem_ + y_base, saved_fb_.data(), saved_fb_.size());
+                send_epdc_update(Rect{0, 0, width_, height_}, RefreshMode::FullFlash);
+            }
+            saved_fb_.clear();
+        }
         if (fb_mem_) {
             ::munmap(fb_mem_, fb_size_);
             fb_mem_ = nullptr;
@@ -477,6 +493,7 @@ private:
     uint32_t marker_ = 0;
     uint32_t last_full_marker_ = 0;
     int ioctl_variant_ = 0;
+    std::vector<uint8_t> saved_fb_;
 };
 
 std::unique_ptr<Display> create_display() {

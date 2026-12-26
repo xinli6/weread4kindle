@@ -12,6 +12,9 @@ enum class EventType {
     SwipeRight,
     SwipeUp,
     SwipeDown,
+    LongPress,    // Finger held stationary >= 360ms (starts text highlight selection)
+    DragMove,     // Finger moving after LongPress (updates selection end in real time)
+    DragEnd,      // Finger lifted after LongPress (shows highlight action bar)
     MenuToggle,
     Sleep,
     Quit

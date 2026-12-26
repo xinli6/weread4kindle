@@ -155,6 +155,7 @@ bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err, bo
         item.author = b["author"].as_string();
         item.cover_url = b["cover"].as_string();
         item.format = b["format"].as_string("epub");
+        item.version = b["version"].as_int64(0);
         item.read_update_time = b["readUpdateTime"].as_int64(0);
         if (auto it = prog_map.find(item.book_id); it != prog_map.end()) {
             const Json& p = *(it->second);
@@ -1337,31 +1338,20 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
 
     std::string enc_id = weread_percent_encode(book_id);
     bool any_net = false;
+    bool bm_ok = false;
 
-    // 1. Fetch user's highlights (划线)
-    Json bm_j;
-    if (fetch_json("https://weread.qq.com/web/book/bookmarklist?bookId=" + enc_id, bm_j)) {
-        any_net = true;
-        if (bm_j["updated"].is_array()) {
-            for (const auto& item : bm_j["updated"].as_array()) {
-                if (!item.is_object()) continue;
-                std::string txt = item["markText"].as_string();
-                if (txt.empty()) continue;
-                BookNoteItem n;
-                n.chapter_uid = item["chapterUid"].as_int(0);
-                n.chapter_title = item["chapterName"].as_string();
-                if (n.chapter_title.empty()) {
-                    auto it = ch_titles.find(n.chapter_uid);
-                    if (it != ch_titles.end()) n.chapter_title = it->second;
-                }
-                n.mark_text = std::move(txt);
-                n.create_time = item["createTime"].as_int64(0);
-                out.push_back(std::move(n));
-            }
-        }
-    }
+    auto parse_range_start = [](const std::string& range_str) -> int {
+        if (range_str.empty()) return -1;
+        char* endp = nullptr;
+        long v = std::strtol(range_str.c_str(), &endp, 10);
+        if (endp == range_str.c_str() || v < 0) return -1;
+        return static_cast<int>(v);
+    };
 
-    // 2. Fetch user's thoughts / comments (我的想法)
+    // 1. Fetch user's thoughts / comments (我的想法) FIRST!
+    // WeRead's /web/review/list properly returns errCode=-2012 when wr_skey expires,
+    // triggering try_renew_session() BEFORE we call /web/book/bookmarklist
+    // (which silently returns HTTP 200 "{}" instead of -2012 on an expired session!).
     Json rev_j;
     if (fetch_json("https://weread.qq.com/web/review/list?bookId=" + enc_id +
                    "&listType=11&mine=1&synckey=0", rev_j)) {
@@ -1374,6 +1364,8 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
                 std::string abs = rev["abstract"].as_string();
                 if (content.empty() && abs.empty()) continue;
                 BookNoteItem n;
+                n.bookmark_id = entry["reviewId"].as_string();
+                if (n.bookmark_id.empty()) n.bookmark_id = rev["reviewId"].as_string();
                 n.chapter_uid = rev["chapterUid"].as_int(0);
                 n.chapter_title = rev["chapterTitle"].as_string();
                 if (n.chapter_title.empty()) {
@@ -1382,34 +1374,131 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
                 }
                 n.mark_text = std::move(abs);
                 n.thought = std::move(content);
+                n.range_start = parse_range_start(rev["range"].as_string());
                 n.create_time = rev["createTime"].as_int64(0);
                 out.push_back(std::move(n));
             }
         }
     }
 
+    // 2. Fetch user's highlights (划线)
+    // CRITICAL: WeRead's /web/book/bookmarklist rejects Referer: https://weread.qq.com/ (returns "{}")!
+    // Must pass the book reader Referer: https://weread.qq.com/web/reader/<hash_id>.
+    std::map<std::string, std::string> bm_hdrs = {
+        {"Referer", "https://weread.qq.com/web/reader/" + weread_hash_id(book_id)}
+    };
+    auto unwrap_bm = [](const Json& j) -> const Json& {
+        if (j["updated"].is_array()) return j;
+        if (j["data"].is_object() && j["data"]["updated"].is_array()) return j["data"];
+        if (j["result"].is_object() && j["result"]["updated"].is_array()) return j["result"];
+        return j;
+    };
+    auto fetch_bookmarks = [&](const std::string& url, Json& out_j) -> bool {
+        auto r = http_.get(url, bm_hdrs);
+        if (!r.ok() || !Json::parse(r.body, out_j) || !out_j.is_object()) {
+            log_warn("WeReadApi", "bookmarklist HTTP " + std::to_string(r.status_code) +
+                     " body=" + r.body.substr(0, 180));
+            return false;
+        }
+        int ec = out_j["errCode"].as_int(0);
+        if (ec == 0) ec = out_j["errcode"].as_int(0);
+        if ((ec == -2012 || !unwrap_bm(out_j)["updated"].is_array()) && try_renew_session()) {
+            r = http_.get(url, bm_hdrs);
+            if (!r.ok() || !Json::parse(r.body, out_j) || !out_j.is_object()) return false;
+            ec = out_j["errCode"].as_int(0);
+            if (ec == 0) ec = out_j["errcode"].as_int(0);
+        }
+        if (ec != 0 || !unwrap_bm(out_j)["updated"].is_array()) {
+            log_warn("WeReadApi", "bookmarklist empty/err ec=" + std::to_string(ec) +
+                     " url=" + url + " body=" + r.body.substr(0, 180));
+            return false;
+        }
+        return true;
+    };
+
+    Json bm_j;
+    if (fetch_bookmarks("https://weread.qq.com/web/book/bookmarklist?bookId=" + enc_id, bm_j) ||
+        fetch_bookmarks("https://i.weread.qq.com/book/bookmarklist?bookId=" + enc_id, bm_j)) {
+        any_net = true;
+        bm_ok = true;
+        const Json& payload = unwrap_bm(bm_j);
+        if (payload["chapters"].is_array()) {
+            for (const auto& ch : payload["chapters"].as_array()) {
+                if (!ch.is_object()) continue;
+                int cuid = ch["chapterUid"].as_int(0);
+                std::string ctitle = ch["title"].as_string();
+                if (cuid > 0 && !ctitle.empty() && ch_titles.find(cuid) == ch_titles.end()) {
+                    ch_titles[cuid] = ctitle;
+                }
+            }
+        }
+        size_t bm_cnt = 0;
+        for (const auto& item : payload["updated"].as_array()) {
+            if (!item.is_object()) continue;
+            // type == 0 is a page bookmark/tab, not a highlight
+            if (item["type"].is_number() && item["type"].as_int(1) == 0) continue;
+            std::string txt = item["markText"].as_string();
+            if (txt.empty()) continue;
+            BookNoteItem n;
+            n.bookmark_id = item["bookmarkId"].as_string();
+            n.chapter_uid = item["chapterUid"].as_int(0);
+            n.chapter_title = item["chapterName"].as_string();
+            if (n.chapter_title.empty()) {
+                auto it = ch_titles.find(n.chapter_uid);
+                if (it != ch_titles.end()) n.chapter_title = it->second;
+            }
+            n.mark_text = std::move(txt);
+            n.range_start = parse_range_start(item["range"].as_string());
+            n.create_time = item["createTime"].as_int64(0);
+            out.push_back(std::move(n));
+            ++bm_cnt;
+        }
+        log_info("WeReadApi", "bookmarklist loaded " + std::to_string(bm_cnt) + " highlights for " + book_id);
+    }
+
     if (any_net) {
+        // Preserve any local-only unsynced notes (or cached highlights if bookmarklist endpoint failed)
+        std::ifstream prev_ifs(cache_path);
+        if (prev_ifs.is_open()) {
+            std::ostringstream pss;
+            pss << prev_ifs.rdbuf();
+            Json pj;
+            if (Json::parse(pss.str(), pj) && pj.is_object() && pj["notes"].is_array()) {
+                for (const auto& it : pj["notes"].as_array()) {
+                    bool is_local_only = it["bookmarkId"].as_string().empty() && it["thought"].as_string().empty();
+                    bool is_cached_highlight = !bm_ok && it["thought"].as_string().empty();
+                    if (!is_local_only && !is_cached_highlight) continue;
+                    std::string mt = it["markText"].as_string();
+                    std::string th = it["thought"].as_string();
+                    int cu = it["chapterUid"].as_int(0);
+                    bool dup = false;
+                    for (const auto& e : out) {
+                        if (e.chapter_uid == cu && e.mark_text == mt && e.thought == th) { dup = true; break; }
+                    }
+                    if (!dup && (!mt.empty() || !th.empty())) {
+                        BookNoteItem n;
+                        n.bookmark_id = it["bookmarkId"].as_string();
+                        n.chapter_uid = cu;
+                        n.chapter_title = it["chapterTitle"].as_string();
+                        n.mark_text = std::move(mt);
+                        n.thought = std::move(th);
+                        n.range_start = it["rangeStart"].as_int(-1);
+                        n.create_time = it["createTime"].as_int64(0);
+                        out.push_back(std::move(n));
+                    }
+                }
+            }
+        }
         std::sort(out.begin(), out.end(), [&](const BookNoteItem& a, const BookNoteItem& b) {
             int oa = ch_order.count(a.chapter_uid) ? ch_order[a.chapter_uid] : 999999;
             int ob = ch_order.count(b.chapter_uid) ? ch_order[b.chapter_uid] : 999999;
             if (oa != ob) return oa < ob;
+            if (a.range_start >= 0 && b.range_start >= 0 && a.range_start != b.range_start) {
+                return a.range_start < b.range_start;
+            }
             return a.create_time < b.create_time;
         });
-        // Cache notes locally for offline viewing
-        Json cj = Json::object();
-        Json arr = Json::array();
-        for (const auto& n : out) {
-            Json it = Json::object();
-            it["chapterUid"] = n.chapter_uid;
-            it["chapterTitle"] = n.chapter_title;
-            it["markText"] = n.mark_text;
-            it["thought"] = n.thought;
-            it["createTime"] = n.create_time;
-            arr.push_back(std::move(it));
-        }
-        cj["notes"] = std::move(arr);
-        std::ofstream ofs(cache_path);
-        if (ofs.is_open()) ofs << cj.dump();
+        save_book_notes(book_id, out);
         log_info("WeReadApi", "Fetched " + std::to_string(out.size()) + " notes/highlights for " + book_id);
         return true;
     }
@@ -1423,10 +1512,12 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
         if (Json::parse(ss.str(), cj) && cj.is_object() && cj["notes"].is_array()) {
             for (const auto& it : cj["notes"].as_array()) {
                 BookNoteItem n;
+                n.bookmark_id = it["bookmarkId"].as_string();
                 n.chapter_uid = it["chapterUid"].as_int(0);
                 n.chapter_title = it["chapterTitle"].as_string();
                 n.mark_text = it["markText"].as_string();
                 n.thought = it["thought"].as_string();
+                n.range_start = it["rangeStart"].as_int(-1);
                 n.create_time = it["createTime"].as_int64(0);
                 out.push_back(std::move(n));
             }
@@ -1435,6 +1526,181 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
     }
 
     if (err) *err = "笔记加载失败，请检查网络连接";
+    return false;
+}
+
+void WeReadApi::save_book_notes(const std::string& book_id, const std::vector<BookNoteItem>& notes) const {
+    if (book_id.empty()) return;
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string cache_path = dir + "/notes.json";
+    Json cj = Json::object();
+    Json arr = Json::array();
+    for (const auto& n : notes) {
+        Json it = Json::object();
+        it["bookmarkId"] = n.bookmark_id;
+        it["chapterUid"] = n.chapter_uid;
+        it["chapterTitle"] = n.chapter_title;
+        it["markText"] = n.mark_text;
+        it["thought"] = n.thought;
+        it["rangeStart"] = n.range_start;
+        it["createTime"] = n.create_time;
+        arr.push_back(std::move(it));
+    }
+    cj["notes"] = std::move(arr);
+    std::ofstream ofs(cache_path);
+    if (ofs.is_open()) ofs << cj.dump();
+}
+
+bool WeReadApi::add_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
+                             int start_offset, int end_offset, const std::string& mark_text,
+                             std::string& out_bookmark_id, std::string* err) {
+    out_bookmark_id.clear();
+    if (book_id.empty() || mark_text.empty()) return false;
+
+    // WeRead /web/book/addBookmark requires Base64-encoded markText!
+    Json req = Json::object();
+    req["bookId"] = book_id;
+    req["chapterUid"] = chapter_uid;
+    req["chapterIdx"] = chapter_idx;
+    req["bookVersion"] = book_version;
+    req["type"] = 1;
+    req["style"] = 1;
+    req["colorStyle"] = 1;
+    req["range"] = std::to_string(std::max(0, start_offset)) + "-" +
+                   std::to_string(std::max(start_offset + 1, end_offset));
+    req["markText"] = base64_encode(mark_text);
+    std::string payload = req.dump();
+
+    auto r = http_.post_json("https://weread.qq.com/web/book/addBookmark", payload);
+    Json j;
+    if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+        int ec = j["errCode"].as_int(0);
+        if (ec == 0) ec = j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.post_json("https://weread.qq.com/web/book/addBookmark", payload);
+            if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+                if (err) *err = "划线同步失败";
+                return false;
+            }
+        }
+        std::string bid = j["bookmarkId"].as_string();
+        if (!bid.empty() || j["succ"].as_int(0) == 1) {
+            out_bookmark_id = bid;
+            log_info("WeReadApi", "Added bookmark id=" + out_bookmark_id + " ch=" + std::to_string(chapter_uid));
+            return true;
+        }
+        log_warn("WeReadApi", "addBookmark failed: " + r.body.substr(0, 200));
+        if (err) *err = j["errMsg"].as_string("划线同步失败");
+        return false;
+    }
+    log_warn("WeReadApi", "addBookmark HTTP " + std::to_string(r.status_code));
+    if (err) *err = "划线同步失败（网络异常）";
+    return false;
+}
+
+bool WeReadApi::add_review(const std::string& book_id, int chapter_uid, int64_t book_version,
+                           int start_offset, int end_offset, const std::string& abstract_text,
+                           const std::string& thought_text, std::string& out_review_id,
+                           std::string* err) {
+    out_review_id.clear();
+    if (book_id.empty() || thought_text.empty()) return false;
+
+    Json req = Json::object();
+    req["bookId"] = book_id;
+    req["chapterUid"] = chapter_uid;
+    req["bookVersion"] = book_version;
+    req["type"] = 1;
+    req["content"] = thought_text;
+    if (!abstract_text.empty()) req["abstract"] = abstract_text;
+    req["range"] = std::to_string(std::max(0, start_offset)) + "-" +
+                   std::to_string(std::max(start_offset + 1, end_offset));
+    std::string payload = req.dump();
+
+    auto r = http_.post_json("https://weread.qq.com/web/review/add", payload);
+    Json j;
+    if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+        int ec = j["errCode"].as_int(0);
+        if (ec == 0) ec = j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.post_json("https://weread.qq.com/web/review/add", payload);
+            if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+                if (err) *err = "想法发布失败";
+                return false;
+            }
+        }
+        std::string rid = j["reviewId"].as_string();
+        if (rid.empty() && j["review"].is_object()) rid = j["review"]["reviewId"].as_string();
+        if (!rid.empty() || j["succ"].as_int(0) == 1 ||
+            (j["errCode"].as_int(0) == 0 && j["errcode"].as_int(0) == 0 && !r.body.empty())) {
+            out_review_id = rid;
+            log_info("WeReadApi", "Added thought/review id=" + out_review_id + " ch=" + std::to_string(chapter_uid));
+            return true;
+        }
+        log_warn("WeReadApi", "addReview failed: " + r.body.substr(0, 200));
+        if (err) *err = j["errMsg"].as_string("想法发布失败");
+        return false;
+    }
+    if (err) *err = "想法发布失败（网络异常）";
+    return false;
+}
+
+bool WeReadApi::remove_bookmark(const std::string& bookmark_id, std::string* err) {
+    if (bookmark_id.empty()) return false;
+    Json req = Json::object();
+    req["bookmarkId"] = bookmark_id;
+    std::string payload = req.dump();
+
+    auto r = http_.post_json("https://weread.qq.com/web/book/removeBookmark", payload);
+    Json j;
+    if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+        int ec = j["errCode"].as_int(0);
+        if (ec == 0) ec = j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.post_json("https://weread.qq.com/web/book/removeBookmark", payload);
+            if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+                if (err) *err = "删除划线失败";
+                return false;
+            }
+        }
+        if (j["succ"].as_int(0) == 1 || (j["errCode"].as_int(0) == 0 && j["errcode"].as_int(0) == 0)) {
+            log_info("WeReadApi", "Removed bookmark id=" + bookmark_id);
+            return true;
+        }
+        if (err) *err = j["errMsg"].as_string("删除划线失败");
+        return false;
+    }
+    if (err) *err = "删除划线失败（网络异常）";
+    return false;
+}
+
+bool WeReadApi::remove_review(const std::string& review_id, std::string* err) {
+    if (review_id.empty()) return false;
+    Json req = Json::object();
+    req["reviewId"] = review_id;
+    std::string payload = req.dump();
+
+    auto r = http_.post_json("https://weread.qq.com/web/review/delete", payload);
+    Json j;
+    if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+        int ec = j["errCode"].as_int(0);
+        if (ec == 0) ec = j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.post_json("https://weread.qq.com/web/review/delete", payload);
+            if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+                if (err) *err = "删除想法失败";
+                return false;
+            }
+        }
+        if (j["succ"].as_int(0) == 1 || (j["errCode"].as_int(0) == 0 && j["errcode"].as_int(0) == 0)) {
+            log_info("WeReadApi", "Removed review/thought id=" + review_id);
+            return true;
+        }
+        if (err) *err = j["errMsg"].as_string("删除想法失败");
+        return false;
+    }
+    if (err) *err = "删除想法失败（网络异常）";
     return false;
 }
 

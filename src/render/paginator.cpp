@@ -384,20 +384,35 @@ std::vector<PageLayout> Paginator::paginate_blocks(const std::string& chapter_ti
         y = m.margin_top;
     };
 
-    // Deduplicate chapter heading when the chapter's first paragraph repeats chapter_title.
-    // If blocks[0] is a richer superset (e.g. "第十九回 情切切..." vs "情切切..."), keep blocks[0] as the heading!
+    // Deduplicate chapter heading when the chapter's first 1..3 paragraphs repeat chapter_title
+    // (handles both single-line duplicates and multi-line EPUB headings like "第3章" + "卡哈马卡的冲突").
     std::string display_title = chapter_title;
     size_t start_block = 0;
     if (!chapter_title.empty() && !blocks.empty() && blocks[0].kind == ContentBlock::Kind::Paragraph) {
         std::string norm_title = normalize_for_title_cmp(chapter_title);
-        std::string norm_first = normalize_for_title_cmp(blocks[0].text);
-        if (!norm_title.empty() &&
-            (norm_first == norm_title ||
-             (norm_first.size() <= norm_title.size() + 24 && norm_first.find(norm_title) != std::string::npos))) {
-            if (norm_first.size() > norm_title.size()) {
-                display_title = blocks[0].text;
+        if (!norm_title.empty()) {
+            std::string combined_norm;
+            std::string combined_raw;
+            size_t max_check = std::min<size_t>(blocks.size(), 3);
+            for (size_t k = 0; k < max_check; ++k) {
+                if (blocks[k].kind != ContentBlock::Kind::Paragraph) break;
+                std::string nf = normalize_for_title_cmp(blocks[k].text);
+                if (nf.empty()) break;
+                combined_norm += nf;
+                if (!combined_raw.empty()) combined_raw += " ";
+                combined_raw += blocks[k].text;
+                if (combined_norm == norm_title ||
+                    (combined_norm.size() <= norm_title.size() + 24 &&
+                     combined_norm.find(norm_title) != std::string::npos)) {
+                    if (k == 0 && combined_norm.size() > norm_title.size()) {
+                        display_title = blocks[0].text;
+                    }
+                    start_block = k + 1;
+                    break;
+                }
+                // Stop early if combined prefix already isn't a prefix of norm_title (unless k == 0 superset)
+                if (norm_title.rfind(combined_norm, 0) != 0) break;
             }
-            start_block = 1;
         }
     }
 

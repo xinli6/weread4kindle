@@ -22,20 +22,15 @@ fi
 export TZ="${TZ:-CST-8}"
 export WEREAD_DATA_DIR="${DATA_DIR}"
 
-# Always restore Kindle UI on exit (normal or abnormal)
+# Always restore Kindle UI cleanly on exit (normal or abnormal)
 cleanup() {
     rm -f /tmp/weread4kindle
+    # Resume Amazon UI processes (KindleDisplay::shutdown already restored the exact pre-launch Home framebuffer)
     killall -CONT awesome cvm pillowd kb 2>/dev/null || true
     if command -v xset >/dev/null 2>&1; then
         DISPLAY=:0 xset r on 2>/dev/null || true
     fi
     lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
-    # Wait briefly for awesome/cvm to wake from SIGCONT, then force X11 & winmgr redraw (no eips -c white wipe!)
-    usleep 200000 2>/dev/null || sleep 1
-    if command -v xrefresh >/dev/null 2>&1; then
-        DISPLAY=:0 xrefresh 2>/dev/null || true
-    fi
-    lipc-set-prop com.lab126.winmgr refresh 1 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 

@@ -162,8 +162,28 @@ public:
             pfds.push_back({d.fd, POLLIN, 0});
         }
 
-        int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
-        if (ret <= 0) return {};
+        int eff_timeout = timeout_ms;
+        if (touch_active_ && touch_started_ && !long_press_active_ && !moved_too_far_) {
+            eff_timeout = std::min(timeout_ms, 45);
+        }
+
+        int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), eff_timeout);
+        if (ret < 0) return {};
+
+        if (ret == 0) {
+            if (touch_active_ && touch_started_ && !long_press_active_ && !moved_too_far_) {
+                if (now_ms() - touch_down_ms_ >= 360) {
+                    if (!(has_voyage_fsr_ && is_voyage_cold_spot(cur_x_, cur_y_))) {
+                        long_press_active_ = true;
+                        last_drag_emit_ms_ = now_ms();
+                        last_drag_x_ = cur_x_;
+                        last_drag_y_ = cur_y_;
+                        return {EventType::LongPress, cur_x_, cur_y_};
+                    }
+                }
+            }
+            return {};
+        }
 
         for (size_t i = 0; i < devices_.size(); ++i) {
             if (!(pfds[i].revents & POLLIN)) continue;
@@ -202,6 +222,9 @@ private:
                 if (ev.value == 1) {
                     touch_active_ = true;
                     touch_started_ = false;
+                    long_press_active_ = false;
+                    moved_too_far_ = false;
+                    touch_down_ms_ = now_ms();
                 } else if (ev.value == 0 && touch_active_) {
                     touch_active_ = false;
                     return finish_touch();
@@ -212,6 +235,9 @@ private:
                 if (ev.value >= 0) {
                     touch_active_ = true;
                     touch_started_ = false;
+                    long_press_active_ = false;
+                    moved_too_far_ = false;
+                    touch_down_ms_ = now_ms();
                 } else if (touch_active_) {
                     touch_active_ = false;
                     return finish_touch();
@@ -225,12 +251,39 @@ private:
                 cur_y_ = (ev.value - dev.min_y) * screen_h_ / span;
                 if (!touch_started_) { start_y_ = cur_y_; touch_started_ = true; }
             }
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && dev.is_touch && touch_active_ && touch_started_) {
+            if (!long_press_active_ && !moved_too_far_) {
+                if (std::abs(cur_x_ - start_x_) > 36 || std::abs(cur_y_ - start_y_) > 36) {
+                    moved_too_far_ = true;
+                } else if (now_ms() - touch_down_ms_ >= 360) {
+                    if (!(has_voyage_fsr_ && is_voyage_cold_spot(cur_x_, cur_y_))) {
+                        long_press_active_ = true;
+                        last_drag_emit_ms_ = now_ms();
+                        last_drag_x_ = cur_x_;
+                        last_drag_y_ = cur_y_;
+                        return {EventType::LongPress, cur_x_, cur_y_};
+                    }
+                }
+            } else if (long_press_active_) {
+                int64_t t = now_ms();
+                if (t - last_drag_emit_ms_ >= 55 &&
+                    (std::abs(cur_x_ - last_drag_x_) >= 12 || std::abs(cur_y_ - last_drag_y_) >= 12)) {
+                    last_drag_emit_ms_ = t;
+                    last_drag_x_ = cur_x_;
+                    last_drag_y_ = cur_y_;
+                    return {EventType::DragMove, cur_x_, cur_y_};
+                }
+            }
         }
         return {};
     }
 
     InputEvent finish_touch() {
         if (!touch_started_) return {};
+        if (long_press_active_) {
+            long_press_active_ = false;
+            return {EventType::DragEnd, cur_x_, cur_y_};
+        }
         if (has_voyage_fsr_ && is_voyage_cold_spot(cur_x_, cur_y_)) return {};
         int dx = cur_x_ - start_x_;
         int dy = cur_y_ - start_y_;
@@ -253,6 +306,11 @@ private:
     int64_t last_power_ms_ = 0;
     bool touch_active_ = false;
     bool touch_started_ = false;
+    bool long_press_active_ = false;
+    bool moved_too_far_ = false;
+    int64_t touch_down_ms_ = 0;
+    int64_t last_drag_emit_ms_ = 0;
+    int last_drag_x_ = 0, last_drag_y_ = 0;
     int start_x_ = 0, start_y_ = 0;
     int cur_x_ = 0, cur_y_ = 0;
 };
