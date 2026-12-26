@@ -191,10 +191,16 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& u
 
     HeaderCtx hctx;
     struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if (!extra_headers.count("User-Agent")) {
+        headers = curl_slist_append(headers, "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    }
     headers = curl_slist_append(headers, "Accept: application/json, text/plain, */*");
-    headers = curl_slist_append(headers, "Origin: https://weread.qq.com");
-    headers = curl_slist_append(headers, "Referer: https://weread.qq.com/");
+    if (!extra_headers.count("Origin")) {
+        headers = curl_slist_append(headers, "Origin: https://weread.qq.com");
+    }
+    if (!extra_headers.count("Referer")) {
+        headers = curl_slist_append(headers, "Referer: https://weread.qq.com/");
+    }
     if (method == "POST") {
         headers = curl_slist_append(headers, "Content-Type: application/json;charset=UTF-8");
     }

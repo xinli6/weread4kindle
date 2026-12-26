@@ -202,20 +202,32 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
             dst.push_back(std::move(ci));
         };
 
+        auto parse_entry = [&](const Json& entry) {
+            if (!entry.is_object()) return;
+            // /web/mp/articles groups each day's push under entry["subReviews"]!
+            if (entry["subReviews"].is_array()) {
+                for (const auto& sub : entry["subReviews"].as_array()) push_one(sub);
+            }
+            push_one(entry);
+        };
+
         if (j["reviews"].is_array()) {
-            for (const auto& it : j["reviews"].as_array()) push_one(it);
+            for (const auto& it : j["reviews"].as_array()) parse_entry(it);
+        }
+        if (j["data"].is_object() && j["data"]["reviews"].is_array()) {
+            for (const auto& it : j["data"]["reviews"].as_array()) parse_entry(it);
         }
         if (j["articles"].is_array()) {
-            for (const auto& it : j["articles"].as_array()) push_one(it);
+            for (const auto& it : j["articles"].as_array()) parse_entry(it);
         }
         if (j["mpReader"].is_object() && j["mpReader"]["articles"].is_array()) {
-            for (const auto& it : j["mpReader"]["articles"].as_array()) push_one(it);
+            for (const auto& it : j["mpReader"]["articles"].as_array()) parse_entry(it);
         }
         if (j["review"].is_object()) {
-            push_one(j["review"]);
+            parse_entry(j["review"]);
         }
         // /web/mp/cover returns top-level {bookId, reviewId, title, ...}
-        push_one(j);
+        parse_entry(j);
     };
 
     bool session_expired = false;
@@ -250,29 +262,35 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
     };
 
     std::string enc_id = weread_percent_encode(book_id);
-    // 1. Primary: i.weread.qq.com/book/articles (returns historical MP articles list!)
-    {
-        std::map<std::string, std::string> app_hdrs;
-        std::string vid = http_.get_cookie("wr_vid");
-        std::string skey = http_.get_cookie("wr_skey");
-        if (!vid.empty()) app_hdrs["vid"] = vid;
-        if (!skey.empty()) app_hdrs["skey"] = skey;
-        for (int page = 0; page < 2; ++page) {
-            int offset = static_cast<int>(out.size());
-            Json j;
-            std::string url = "https://i.weread.qq.com/book/articles?bookId=" + enc_id +
-                              "&offset=" + std::to_string(offset) + "&count=20";
-            if (!fetch_json_with_renew(url, j, app_hdrs)) break;
-            size_t before = out.size();
-            parse_reviews(j, out);
-            if (out.size() - before < 15) break;
+    std::string mp_referer = "https://weread.qq.com/web/mp/reader/" + weread_hash_id(book_id);
+    std::map<std::string, std::string> mp_hdrs = {{"Referer", mp_referer}};
+
+    // 1. Primary: GET https://weread.qq.com/web/mp/articles?bookId=...&offset=... (paginated by push groups)
+    int group_offset = 0;
+    for (int page = 0; page < 5; ++page) {
+        Json j;
+        std::string url = "https://weread.qq.com/web/mp/articles?bookId=" + enc_id +
+                          "&offset=" + std::to_string(group_offset);
+        if (!fetch_json_with_renew(url, j, mp_hdrs)) {
+            log_warn("WeReadApi", "MP articles page " + std::to_string(page) + " failed (" + last_diag + ")");
+            break;
         }
+        int groups = j["reviews"].is_array() ? static_cast<int>(j["reviews"].as_array().size()) : 0;
+        if (groups == 0 && j["data"].is_object() && j["data"]["reviews"].is_array()) {
+            groups = static_cast<int>(j["data"]["reviews"].as_array().size());
+        }
+        size_t before = out.size();
+        parse_reviews(j, out);
+        size_t added = out.size() - before;
+        group_offset += groups;
+        if (groups == 0 || added == 0) break;
+        if (j["length"].is_number() && j["length"].as_int(1) <= 0) break;
     }
 
-    // 2. Fallback: /web/mp/cover (returns latest article at top level)
+    // 2. Fallback: GET https://weread.qq.com/web/mp/cover?bookId=... (latest article)
     if (out.empty()) {
         Json j;
-        if (fetch_json_with_renew("https://weread.qq.com/web/mp/cover?bookId=" + enc_id, j)) {
+        if (fetch_json_with_renew("https://weread.qq.com/web/mp/cover?bookId=" + enc_id, j, mp_hdrs)) {
             parse_reviews(j, out);
         }
     }
