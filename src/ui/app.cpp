@@ -101,6 +101,7 @@ int App::run() {
                 profile_view_->render(*canvas_, *display_, true);
             } else if (act == ShelfAction::OpenBook) {
                 last_read_book_ = chosen;
+                api_->touch_book_read_time(chosen.book_id);
                 // Instant visual feedback before network/chapter load
                 canvas_->clear(255);
                 std::string msg = "正在打开《" + chosen.title + "》...";
@@ -164,7 +165,7 @@ int App::run() {
                 running_ = false;
             } else if (act == ReaderAction::BackToShelf) {
                 screen_ = Screen::Shelf;
-                shelf_view_->resume();
+                shelf_view_->bump_book_to_top(last_read_book_.book_id);
                 shelf_view_->render(*canvas_, *display_, true);
             } else {
                 reader_view_->render(*canvas_, false);

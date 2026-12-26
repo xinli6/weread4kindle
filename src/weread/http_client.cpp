@@ -156,6 +156,12 @@ void HttpClient::parse_set_cookie(const std::string& header_line) {
         std::string k = trim(kv.substr(0, eq));
         std::string v = trim(kv.substr(eq + 1));
         if (!k.empty()) {
+            // Never let a transient server error / Max-Age=0 wipe saved WeRead auth cookies
+            if ((v.empty() || v == "deleted") &&
+                (k == "wr_skey" || k == "wr_vid" || k == "wr_rt" ||
+                 k == "wr_gid" || k == "wr_fp" || k == "wr_ql" || k == "wr_pf")) {
+                return;
+            }
             std::lock_guard<std::mutex> lk(cookie_mu_);
             cookies_[k] = v;
         }

@@ -45,6 +45,31 @@ void ShelfView::resume() {
     dirty_ = true;
 }
 
+void ShelfView::bump_book_to_top(const std::string& book_id) {
+    if (book_id.empty()) {
+        dirty_ = true;
+        return;
+    }
+    int64_t now = static_cast<int64_t>(std::time(nullptr));
+    api_.touch_book_read_time(book_id, now);
+    for (size_t i = 0; i < books_.size(); ++i) {
+        if (books_[i].book_id == book_id) {
+            BookItem item = std::move(books_[i]);
+            item.read_update_time = now;
+            if (i > 0) {
+                books_.erase(books_.begin() + static_cast<ptrdiff_t>(i));
+                books_.insert(books_.begin(), std::move(item));
+            } else {
+                books_[0] = std::move(item);
+            }
+            page_ = 0;
+            dirty_ = true;
+            return;
+        }
+    }
+    dirty_ = true;
+}
+
 void ShelfView::clear_state() {
     books_.clear();
     cover_cache_.clear();

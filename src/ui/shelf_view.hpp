@@ -26,6 +26,7 @@ public:
 
     void enter(bool prefer_cache = false);
     void resume(); // Instant return from Reader without blocking network reload
+    void bump_book_to_top(const std::string& book_id); // Move just-read book to slot #1 & page 0
     void clear_state();
     void clear_cover_cache() { cover_cache_.clear(); dirty_ = true; }
     const std::vector<BookItem>& books() const { return books_; }

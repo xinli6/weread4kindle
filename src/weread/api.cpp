@@ -29,12 +29,27 @@ WeReadApi::WeReadApi(HttpClient& http, const AppConfig& cfg)
     : http_(http), cfg_(cfg) {}
 
 bool WeReadApi::try_renew_session() {
+    std::string old_skey = http_.get_cookie("wr_skey");
     auto r = http_.post_json("https://weread.qq.com/web/login/renewal", R"({"rq":"%2Fweb%2Fshelf"})");
     if (r.ok()) {
-        http_.save_cookies(cfg_.cookies_file());
-        log_info("WeReadApi", "Auto-renewed WeRead session on -2012");
+        std::string new_skey = http_.get_cookie("wr_skey");
+        // Only persist cookies when auth tokens are intact
+        if (!new_skey.empty() || !http_.get_cookie("wr_vid").empty()) {
+            http_.save_cookies(cfg_.cookies_file());
+        }
+        if (!new_skey.empty() && new_skey != old_skey) {
+            log_info("WeReadApi", "Auto-renewed WeRead session (wr_skey refreshed)");
+            return true;
+        }
+        Json j;
+        if (Json::parse(r.body, j) && j.is_object() && j["succ"].as_int(0) == 1) {
+            log_info("WeReadApi", "Auto-renewed WeRead session on -2012");
+            return true;
+        }
+        log_warn("WeReadApi", "Session renewal unexpected body: " + r.body.substr(0, 160));
         return true;
     }
+    log_warn("WeReadApi", "Session renewal HTTP failed: " + std::to_string(r.status_code) + " " + r.error);
     return false;
 }
 
@@ -169,11 +184,44 @@ bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err, bo
         if (!item.book_id.empty()) out.push_back(std::move(item));
     }
 
+    // Merge local recent_reads.json timestamps so fast-startup cache always keeps just-read books at top
+    {
+        std::ifstream rifs(cfg_.data_dir + "/recent_reads.json");
+        if (rifs.is_open()) {
+            std::ostringstream rss;
+            rss << rifs.rdbuf();
+            Json rj;
+            if (Json::parse(rss.str(), rj) && rj.is_object()) {
+                for (auto& item : out) {
+                    int64_t lts = rj[item.book_id].as_int64(0);
+                    if (lts > item.read_update_time) item.read_update_time = lts;
+                }
+            }
+        }
+    }
+
     std::sort(out.begin(), out.end(), [](const BookItem& a, const BookItem& b) {
         return a.read_update_time > b.read_update_time;
     });
     log_info("WeReadApi", "Fetched bookshelf: " + std::to_string(out.size()) + " books" + (from_cache ? " (cached)" : ""));
     return true;
+}
+
+void WeReadApi::touch_book_read_time(const std::string& book_id, int64_t ts) const {
+    if (book_id.empty()) return;
+    if (ts <= 0) ts = static_cast<int64_t>(std::time(nullptr));
+    std::string path = cfg_.data_dir + "/recent_reads.json";
+    Json j = Json::object();
+    std::ifstream ifs(path);
+    if (ifs.is_open()) {
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        Json parsed;
+        if (Json::parse(ss.str(), parsed) && parsed.is_object()) j = std::move(parsed);
+    }
+    j[book_id] = ts;
+    std::ofstream ofs(path);
+    if (ofs.is_open()) ofs << j.dump();
 }
 
 bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err) {

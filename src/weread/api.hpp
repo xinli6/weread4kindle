@@ -98,6 +98,7 @@ public:
     WeReadApi(HttpClient& http, const AppConfig& cfg);
 
     bool fetch_bookshelf(std::vector<BookItem>& out, std::string* err = nullptr, bool prefer_cache = false);
+    void touch_book_read_time(const std::string& book_id, int64_t ts = 0) const;
     bool fetch_chapters(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err = nullptr);
     bool fetch_chapter_content(const std::string& book_id, int chapter_uid, const std::string& format,
                                std::string& out_html, std::string* err = nullptr,
