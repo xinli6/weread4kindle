@@ -1,4 +1,5 @@
 #include "ui/profile_view.hpp"
+#include "core/config.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -70,6 +71,40 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
                 }
             }
             confirm_logout_ = false;
+            dirty_ = true;
+            return ProfileAction::None;
+        }
+
+        // [检查更新] / [立即更新到 vX.Y.Z] button (y: H - 418 .. H - 322)
+        if (ev.y >= H - 424 && ev.y <= H - 318 && ev.x >= 120 && ev.x <= W - 120) {
+            if (update_installed_) {
+                return ProfileAction::Quit;
+            }
+            if (update_checked_ && update_info_.has_update) {
+                std::string err;
+                update_status_ = "正在下载更新 " + update_info_.tag_name + "...";
+                if (api_.install_app_update(update_info_, nullptr, &err)) {
+                    update_installed_ = true;
+                    update_status_ = "已更新至 " + update_info_.tag_name + "！点击下方按钮退出重进生效";
+                } else {
+                    update_status_ = err.empty() ? "下载安装失败，请重试" : err;
+                }
+            } else {
+                std::string err;
+                if (api_.check_app_update(kAppVersion, update_info_, &err)) {
+                    update_checked_ = true;
+                    if (update_info_.has_update) {
+                        char sbuf[32];
+                        std::snprintf(sbuf, sizeof(sbuf), "%.1f MB",
+                                      static_cast<double>(update_info_.size_bytes) / (1024.0 * 1024.0));
+                        update_status_ = "发现新版本 " + update_info_.tag_name + " (" + std::string(sbuf) + ")";
+                    } else {
+                        update_status_ = "已是最新版本 (" + std::string(kAppVersion) + ")";
+                    }
+                } else {
+                    update_status_ = err.empty() ? "检查更新失败" : err;
+                }
+            }
             dirty_ = true;
             return ProfileAction::None;
         }
@@ -187,8 +222,30 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     int hw = font_.measure_width(hint, 24);
     font_.draw_text(canvas, (W - hw) / 2, 1054, hint, 24, 90);
 
-    // ---- Account Action / Logout Section (anchored from bottom H) ----
+    // ---- OTA Online Update & Account Action Section (anchored from bottom H) ----
     if (!confirm_logout_) {
+        if (!update_status_.empty()) {
+            int usw = font_.measure_width(update_status_, 26);
+            font_.draw_text_clipped(canvas, std::max(48, (W - usw) / 2), H - 442, W - 96, update_status_, 26, 40);
+        }
+
+        int ubx = 140, uby = H - 418, ubw = W - 280, ubh = 92;
+        bool highlight_upd = (update_checked_ && update_info_.has_update) || update_installed_;
+        std::string ulbl = update_installed_
+            ? "更新完成 · 点击退出应用"
+            : ((update_checked_ && update_info_.has_update)
+                   ? ("立即无线更新到 " + update_info_.tag_name)
+                   : "检查在线更新");
+        if (highlight_upd) {
+            canvas.fill_rect(ubx, uby, ubw, ubh, 0);
+            int ulw = font_.measure_width(ulbl, 32, true);
+            font_.draw_text(canvas, ubx + (ubw - ulw) / 2, uby + 58, ulbl, 32, 255, true);
+        } else {
+            canvas.stroke_rect(ubx, uby, ubw, ubh, 2, 0);
+            int ulw = font_.measure_width(ulbl, 32, true);
+            font_.draw_text(canvas, ubx + (ubw - ulw) / 2, uby + 58, ulbl, 32, 0, true);
+        }
+
         int bx = 140, by = H - 292, bw = W - 280, bh = 96;
         canvas.stroke_rect(bx, by, bw, bh, 3, 0);
         std::string lbl = "退出登录 / 切换账号";
@@ -212,7 +269,7 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     }
 
     // Subtle footer version
-    std::string ver = "微信读书 for Kindle · v2.0.0";
+    std::string ver = std::string("微信读书 for Kindle · ") + kAppVersion;
     int vw = font_.measure_width(ver, 22);
     font_.draw_text(canvas, (W - vw) / 2, H - 42, ver, 22, 100);
 

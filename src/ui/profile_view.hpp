@@ -45,6 +45,12 @@ private:
     int view_h_ = 1448;
     bool confirm_logout_ = false;
     bool dirty_ = true;
+
+    // OTA online update state
+    UpdateInfo update_info_;
+    bool update_checked_ = false;
+    bool update_installed_ = false;
+    std::string update_status_;
 };
 
 } // namespace wr

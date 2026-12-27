@@ -33,7 +33,8 @@ public:
     // Stream large file directly to disk with low RAM usage; progress_cb returns false to abort.
     using ProgressCb = std::function<bool(int64_t dl_now, int64_t dl_total)>;
     bool download_file(const std::string& url, const std::string& dest_path,
-                       const ProgressCb& progress_cb = nullptr, std::string* err = nullptr);
+                       const ProgressCb& progress_cb = nullptr, std::string* err = nullptr,
+                       const std::map<std::string, std::string>& extra_headers = {});
 
 private:
     HttpResponse request(const std::string& method, const std::string& url,

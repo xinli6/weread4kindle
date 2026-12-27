@@ -3,6 +3,8 @@
 
 namespace wr {
 
+constexpr const char* kAppVersion = "v2.4.0";
+
 struct AppConfig {
     std::string data_dir = "./data";
     std::string font_path;               // Empty = auto-detect Kindle/system CJK font
@@ -16,6 +18,8 @@ struct AppConfig {
     int idle_timeout_sec = 180;          // Stop counting reading time after 3 min no page turn
     std::string last_book_id;
     std::string cookie_override;         // Optional manual browser cookie fallback
+    std::string github_token;            // Optional read-only GitHub PAT for private repo OTA updates
+    std::string update_mirror;           // Optional GitHub download mirror prefix (empty = direct)
 
     std::string config_file() const { return data_dir + "/config.json"; }
     std::string cookies_file() const { return data_dir + "/cookies.json"; }

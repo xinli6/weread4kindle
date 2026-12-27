@@ -197,23 +197,28 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& u
 
     HeaderCtx hctx;
     struct curl_slist* headers = nullptr;
+    bool is_weread = (url.find("weread.qq.com") != std::string::npos);
     if (!extra_headers.count("User-Agent")) {
         headers = curl_slist_append(headers, "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     }
-    headers = curl_slist_append(headers, "Accept: application/json, text/plain, */*");
-    if (!extra_headers.count("Origin")) {
+    if (!extra_headers.count("Accept")) {
+        headers = curl_slist_append(headers, "Accept: application/json, text/plain, */*");
+    }
+    if (is_weread && !extra_headers.count("Origin")) {
         headers = curl_slist_append(headers, "Origin: https://weread.qq.com");
     }
-    if (!extra_headers.count("Referer")) {
+    if (is_weread && !extra_headers.count("Referer")) {
         headers = curl_slist_append(headers, "Referer: https://weread.qq.com/");
     }
     if (method == "POST") {
         headers = curl_slist_append(headers, "Content-Type: application/json;charset=UTF-8");
     }
-    std::string cookie_hdr = build_cookie_header();
-    if (!cookie_hdr.empty()) {
-        std::string line = "Cookie: " + cookie_hdr;
-        headers = curl_slist_append(headers, line.c_str());
+    if (is_weread) {
+        std::string cookie_hdr = build_cookie_header();
+        if (!cookie_hdr.empty()) {
+            std::string line = "Cookie: " + cookie_hdr;
+            headers = curl_slist_append(headers, line.c_str());
+        }
     }
     for (const auto& kv : extra_headers) {
         std::string line = kv.first + ": " + kv.second;
@@ -264,7 +269,8 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& u
 }
 
 bool HttpClient::download_file(const std::string& url, const std::string& dest_path,
-                               const ProgressCb& progress_cb, std::string* err) {
+                               const ProgressCb& progress_cb, std::string* err,
+                               const std::map<std::string, std::string>& extra_headers) {
     FILE* fp = std::fopen(dest_path.c_str(), "wb");
     if (!fp) {
         if (err) *err = "Cannot open file for writing: " + dest_path;
@@ -294,7 +300,15 @@ bool HttpClient::download_file(const std::string& url, const std::string& dest_p
     };
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Linux; Android 13) WeRead/8.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "weread4kindle");
+    struct curl_slist* dl_headers = nullptr;
+    for (const auto& kv : extra_headers) {
+        std::string line = kv.first + ": " + kv.second;
+        dl_headers = curl_slist_append(dl_headers, line.c_str());
+    }
+    if (dl_headers) {
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, dl_headers);
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, static_cast<size_t(*)(char*, size_t, size_t, void*)>(file_write_cb));
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -314,6 +328,7 @@ bool HttpClient::download_file(const std::string& url, const std::string& dest_p
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (dl_headers) curl_slist_free_all(dl_headers);
     curl_easy_cleanup(curl);
     std::fclose(fp);
 

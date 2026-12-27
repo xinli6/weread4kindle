@@ -1113,7 +1113,9 @@ bool has_font_ext(const std::string& name) {
 }
 
 // Stream-extract the first .ttf/.otf/.ttc file from a standard ZIP archive using zlib (low RAM).
-bool extract_font_from_zip(const std::string& zip_path, const std::string& out_path, std::string* err) {
+bool extract_zip_entry(const std::string& zip_path,
+                       const std::function<bool(const std::string&)>& matcher,
+                       const std::string& out_path, std::string* err) {
     FILE* fp = std::fopen(zip_path.c_str(), "rb");
     if (!fp) { if (err) *err = "Cannot open zip"; return false; }
 
@@ -1121,7 +1123,6 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
     long file_size = std::ftell(fp);
     if (file_size < 22) { std::fclose(fp); if (err) *err = "Invalid zip"; return false; }
 
-    // Locate End of Central Directory (EOCD: 0x06054b50) within last 64KB
     long search_len = std::min<long>(file_size, 65557);
     std::vector<uint8_t> tail(static_cast<size_t>(search_len));
     std::fseek(fp, file_size - search_len, SEEK_SET);
@@ -1164,7 +1165,7 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
         uint32_t loff = rd_le32(cd.data() + pos + 42);
         if (pos + 46 + name_len <= cd.size()) {
             std::string fname(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
-            if (has_font_ext(fname) && fname.find("__MACOSX") == std::string::npos) {
+            if (fname.find("__MACOSX") == std::string::npos && matcher(fname)) {
                 method = m;
                 comp_size = cs;
                 local_off = loff;
@@ -1177,11 +1178,10 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
 
     if (!found) {
         std::fclose(fp);
-        if (err) *err = "No TTF/OTF inside zip";
+        if (err) *err = "Target entry not found inside zip";
         return false;
     }
 
-    // Read local file header to find exact data start
     uint8_t lhdr[30];
     std::fseek(fp, static_cast<long>(local_off), SEEK_SET);
     if (std::fread(lhdr, 1, 30, fp) != 30 || rd_le32(lhdr) != 0x04034b50u) {
@@ -1194,14 +1194,13 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
     std::fseek(fp, static_cast<long>(local_off + 30 + lname_len + lextra_len), SEEK_SET);
 
     FILE* out = std::fopen(out_path.c_str(), "wb");
-    if (!out) { std::fclose(fp); if (err) *err = "Cannot create font file"; return false; }
+    if (!out) { std::fclose(fp); if (err) *err = "Cannot create output file"; return false; }
 
     bool ok = false;
     uint8_t in_buf[32768];
     uint8_t out_buf[32768];
 
     if (method == 0) {
-        // Stored (uncompressed)
         uint32_t rem = comp_size;
         ok = true;
         while (rem > 0) {
@@ -1213,7 +1212,6 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
             rem -= static_cast<uint32_t>(chunk);
         }
     } else if (method == 8) {
-        // Deflate via raw zlib stream (-MAX_WBITS)
         z_stream zs{};
         if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
             uint32_t rem = comp_size;
@@ -1249,6 +1247,10 @@ bool extract_font_from_zip(const std::string& zip_path, const std::string& out_p
         if (err) *err = "Zip decompress failed";
     }
     return ok;
+}
+
+bool extract_font_from_zip(const std::string& zip_path, const std::string& out_path, std::string* err) {
+    return extract_zip_entry(zip_path, [](const std::string& fn) { return has_font_ext(fn); }, out_path, err);
 }
 
 } // namespace
@@ -2183,6 +2185,184 @@ int WeReadApi::clear_all_book_cache() {
     mkdir(cfg_.cache_dir().c_str(), 0755);
     log_info("WeReadApi", "Cleared book cache: removed " + std::to_string(removed) + " files");
     return removed;
+}
+
+namespace {
+std::vector<int> parse_semver_parts(const std::string& tag) {
+    std::vector<int> v;
+    size_t i = 0;
+    while (i < tag.size() && !std::isdigit(static_cast<unsigned char>(tag[i]))) ++i;
+    while (i < tag.size()) {
+        int num = 0;
+        bool any = false;
+        while (i < tag.size() && std::isdigit(static_cast<unsigned char>(tag[i]))) {
+            num = num * 10 + (tag[i] - '0');
+            any = true;
+            ++i;
+        }
+        if (any) v.push_back(num);
+        if (i < tag.size() && tag[i] == '.') ++i;
+        else break;
+    }
+    while (v.size() < 3) v.push_back(0);
+    return v;
+}
+
+bool is_newer_version(const std::string& cur_tag, const std::string& remote_tag) {
+    auto a = parse_semver_parts(cur_tag);
+    auto b = parse_semver_parts(remote_tag);
+    for (size_t i = 0; i < 3; ++i) {
+        if (b[i] != a[i]) return b[i] > a[i];
+    }
+    return false;
+}
+} // namespace
+
+bool WeReadApi::check_app_update(const std::string& current_version, UpdateInfo& out, std::string* err) {
+    out = UpdateInfo{};
+    std::map<std::string, std::string> hdrs = {
+        {"User-Agent", "weread4kindle"},
+        {"Accept", "application/vnd.github+json"}
+    };
+    if (!cfg_.github_token.empty()) {
+        hdrs["Authorization"] = "Bearer " + cfg_.github_token;
+    }
+
+    auto r = http_.get("https://api.github.com/repos/xinli6/weread4kindle/releases/latest", hdrs);
+    if (!r.ok()) {
+        if (r.status_code == 404 || r.status_code == 401 || r.status_code == 403) {
+            if (err) *err = cfg_.github_token.empty()
+                ? "检查失败（私有仓库请在 config.json 配置 github_token）"
+                : "GitHub 鉴权失败，请检查 github_token";
+        } else {
+            if (err) *err = "检查更新失败，请检查网络 (" +
+                            (r.error.empty() ? std::to_string(r.status_code) : r.error) + ")";
+        }
+        return false;
+    }
+
+    Json j;
+    if (!Json::parse(r.body, j) || !j.is_object()) {
+        if (err) *err = "更新响应解析失败";
+        return false;
+    }
+    out.tag_name = j["tag_name"].as_string();
+    out.title = j["name"].as_string();
+    if (out.tag_name.empty()) {
+        if (err) *err = "未找到可用发布版本";
+        return false;
+    }
+
+    if (j["assets"].is_array()) {
+        for (const auto& a : j["assets"].as_array()) {
+            if (!a.is_object()) continue;
+            std::string name = a["name"].as_string();
+            if (name.size() > 4 && name.substr(name.size() - 4) == ".zip") {
+                out.asset_name = name;
+                out.download_url = a["browser_download_url"].as_string();
+                out.asset_api_url = a["url"].as_string();
+                out.size_bytes = a["size"].as_int64(0);
+                break;
+            }
+        }
+    }
+    out.has_update = is_newer_version(current_version, out.tag_name) &&
+                     (!out.download_url.empty() || !out.asset_api_url.empty());
+    log_info("WeReadApi", "Update check: current=" + current_version + " latest=" + out.tag_name +
+             " has_update=" + (out.has_update ? "1" : "0"));
+    return true;
+}
+
+bool WeReadApi::install_app_update(const UpdateInfo& info,
+                                   const HttpClient::ProgressCb& progress_cb,
+                                   std::string* err) {
+    if (info.download_url.empty() && info.asset_api_url.empty()) {
+        if (err) *err = "缺少安装包下载地址";
+        return false;
+    }
+
+    std::string zip_tmp = cfg_.data_dir + "/update.zip.tmp";
+    std::string dl_url;
+    std::map<std::string, std::string> dl_hdrs;
+    if (!cfg_.github_token.empty() && !info.asset_api_url.empty()) {
+        dl_url = info.asset_api_url;
+        dl_hdrs["Authorization"] = "Bearer " + cfg_.github_token;
+        dl_hdrs["Accept"] = "application/octet-stream";
+    } else {
+        dl_url = cfg_.update_mirror.empty() ? info.download_url : (cfg_.update_mirror + info.download_url);
+    }
+
+    if (!http_.download_file(dl_url, zip_tmp, progress_cb, err, dl_hdrs)) {
+        return false;
+    }
+
+    std::string bin_dir = "/mnt/us/extensions/weread4kindle/bin";
+    struct stat st{};
+    if (::stat(bin_dir.c_str(), &st) != 0) {
+        bin_dir = cfg_.data_dir + "/ota_bin";
+        mkdir(bin_dir.c_str(), 0755);
+    }
+
+    std::string new_bin = bin_dir + "/weread4kindle.new";
+    std::string dst_bin = bin_dir + "/weread4kindle";
+    std::string zerr;
+    bool ok = extract_zip_entry(
+        zip_tmp,
+        [](const std::string& fn) {
+            return fn == "extensions/weread4kindle/bin/weread4kindle" ||
+                   (fn.size() >= 18 && fn.substr(fn.size() - 18) == "/bin/weread4kindle");
+        },
+        new_bin, &zerr);
+    if (!ok) {
+        std::remove(zip_tmp.c_str());
+        if (err) *err = "解压主程序失败: " + zerr;
+        return false;
+    }
+
+    struct stat nst{};
+    bool valid_elf = false;
+    if (::stat(new_bin.c_str(), &nst) == 0 && nst.st_size > 200000) {
+        FILE* f = std::fopen(new_bin.c_str(), "rb");
+        if (f) {
+            uint8_t magic[4] = {};
+            if (std::fread(magic, 1, 4, f) == 4 &&
+                magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+                valid_elf = true;
+            }
+            std::fclose(f);
+        }
+    }
+    if (!valid_elf) {
+        std::remove(new_bin.c_str());
+        std::remove(zip_tmp.c_str());
+        if (err) *err = "安装包校验失败（非有效程序文件）";
+        return false;
+    }
+
+    ::chmod(new_bin.c_str(), 0755);
+    if (std::rename(new_bin.c_str(), dst_bin.c_str()) != 0) {
+        std::remove(new_bin.c_str());
+        std::remove(zip_tmp.c_str());
+        if (err) *err = "替换主程序失败";
+        return false;
+    }
+
+    std::string new_sh = bin_dir + "/start.sh.new";
+    std::string dst_sh = bin_dir + "/start.sh";
+    if (extract_zip_entry(
+            zip_tmp,
+            [](const std::string& fn) {
+                return fn == "extensions/weread4kindle/bin/start.sh" ||
+                       (fn.size() >= 13 && fn.substr(fn.size() - 13) == "/bin/start.sh");
+            },
+            new_sh, nullptr)) {
+        ::chmod(new_sh.c_str(), 0755);
+        std::rename(new_sh.c_str(), dst_sh.c_str());
+    }
+
+    std::remove(zip_tmp.c_str());
+    log_info("WeReadApi", "OTA update installed successfully: " + info.tag_name);
+    return true;
 }
 
 int64_t WeReadApi::get_cache_size_bytes() const {

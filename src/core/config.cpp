@@ -45,6 +45,8 @@ bool AppConfig::load() {
     if (j["idle_timeout_sec"].is_number()) idle_timeout_sec = j["idle_timeout_sec"].as_int(idle_timeout_sec);
     if (j["last_book_id"].is_string()) last_book_id = j["last_book_id"].as_string();
     if (j["cookie_override"].is_string()) cookie_override = j["cookie_override"].as_string();
+    if (j["github_token"].is_string()) github_token = j["github_token"].as_string();
+    if (j["update_mirror"].is_string()) update_mirror = j["update_mirror"].as_string();
     return true;
 }
 
@@ -63,6 +65,8 @@ bool AppConfig::save() const {
     j["idle_timeout_sec"] = idle_timeout_sec;
     j["last_book_id"] = last_book_id;
     j["cookie_override"] = cookie_override;
+    if (!github_token.empty()) j["github_token"] = github_token;
+    if (!update_mirror.empty()) j["update_mirror"] = update_mirror;
 
     std::ofstream ofs(config_file());
     if (!ofs.is_open()) return false;

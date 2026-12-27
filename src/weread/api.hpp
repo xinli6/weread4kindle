@@ -93,6 +93,16 @@ struct UserProfile {
     std::string member_label; // e.g. "付费会员 · 剩30天", "体验卡 · 剩7天", "非会员"
 };
 
+struct UpdateInfo {
+    std::string tag_name;
+    std::string title;
+    std::string download_url;
+    std::string asset_api_url;
+    std::string asset_name;
+    int64_t size_bytes = 0;
+    bool has_update = false;
+};
+
 class WeReadApi {
 public:
     WeReadApi(HttpClient& http, const AppConfig& cfg);
@@ -157,6 +167,12 @@ public:
     // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally
     bool fetch_user_profile(UserProfile& out, std::string* err = nullptr);
     bool fetch_avatar(const std::string& user_vid, const std::string& avatar_url, std::string& out_local_path);
+
+    // OTA wireless self-update via GitHub Releases (supports both public & private repos via config.json github_token)
+    bool check_app_update(const std::string& current_version, UpdateInfo& out, std::string* err = nullptr);
+    bool install_app_update(const UpdateInfo& info,
+                            const HttpClient::ProgressCb& progress_cb = nullptr,
+                            std::string* err = nullptr);
 
     // Cache management
     void clear_runtime_cache();
