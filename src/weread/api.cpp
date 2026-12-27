@@ -423,8 +423,199 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
     return false;
 }
 
+namespace {
+
+std::string js_unescape_mp(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char nx = raw[i + 1];
+            if (nx == 'n') { out.push_back('\n'); ++i; continue; }
+            if (nx == 'r') { ++i; continue; }
+            if (nx == 't') { out.push_back(' '); ++i; continue; }
+            if (nx == '/' || nx == '"' || nx == '\'' || nx == '\\') {
+                out.push_back(nx); ++i; continue;
+            }
+            if (nx == 'x' && i + 3 < raw.size()) {
+                auto hexv = [](char ch) -> int {
+                    if (ch >= '0' && ch <= '9') return ch - '0';
+                    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                    return -1;
+                };
+                int hi = hexv(raw[i + 2]), lo = hexv(raw[i + 3]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 3;
+                    continue;
+                }
+            }
+            if (nx == 'u' && i + 5 < raw.size()) {
+                unsigned int cp = 0;
+                bool ok = true;
+                for (int k = 0; k < 4; ++k) {
+                    char ch = raw[i + 2 + k];
+                    int v = -1;
+                    if (ch >= '0' && ch <= '9') v = ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+                    if (v < 0) { ok = false; break; }
+                    cp = (cp << 4) | static_cast<unsigned int>(v);
+                }
+                if (ok) {
+                    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+std::string extract_js_string_after(const std::string& src, size_t pos, size_t* out_end = nullptr) {
+    size_t i = pos;
+    while (i < src.size() && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n' ||
+                              src[i] == ':' || src[i] == '=')) ++i;
+    if (src.compare(i, 8, "JsDecode") == 0) {
+        i += 8;
+        while (i < src.size() && (src[i] == ' ' || src[i] == '\t' || src[i] == '(')) ++i;
+    }
+    if (i >= src.size() || (src[i] != '\'' && src[i] != '"')) return "";
+    char q = src[i++];
+    size_t start = i;
+    while (i < src.size()) {
+        if (src[i] == '\\' && i + 1 < src.size()) { i += 2; continue; }
+        if (src[i] == q) break;
+        ++i;
+    }
+    if (out_end) *out_end = (i < src.size() ? i + 1 : i);
+    return js_unescape_mp(src.substr(start, i - start));
+}
+
+// Parse WeChat "图文消息 / 小绿书" inline script payload (picture_page_info_list + content_noencode)
+std::string extract_mp_picture_post(const std::string& html) {
+    std::string out;
+
+    // 1. Extract images from picture_page_info_list
+    size_t plist = html.find("picture_page_info_list");
+    if (plist != std::string::npos) {
+        size_t lb = html.find('[', plist);
+        if (lb != std::string::npos) {
+            int depth = 0;
+            bool in_q = false;
+            char qch = 0;
+            size_t rb = lb;
+            for (; rb < html.size(); ++rb) {
+                char c = html[rb];
+                if (in_q) {
+                    if (c == '\\' && rb + 1 < html.size()) { ++rb; continue; }
+                    if (c == qch) in_q = false;
+                    continue;
+                }
+                if (c == '\'' || c == '"') { in_q = true; qch = c; continue; }
+                if (c == '[') ++depth;
+                else if (c == ']') {
+                    --depth;
+                    if (depth == 0) break;
+                }
+            }
+            if (rb > lb) {
+                std::string arr = html.substr(lb, rb - lb + 1);
+                std::vector<std::string> seen_urls;
+                size_t cur = 0;
+                while (cur < arr.size()) {
+                    size_t cp = arr.find("cdn_url", cur);
+                    if (cp == std::string::npos) break;
+                    size_t after_key = cp + 7;
+                    if (after_key < arr.size() && (arr[after_key] == '"' || arr[after_key] == '\'')) ++after_key;
+                    size_t endp = after_key;
+                    std::string u = extract_js_string_after(arr, after_key, &endp);
+                    cur = std::max(cp + 7, endp);
+                    // Clean HTML-escaped &amp; inside URL
+                    size_t amp = 0;
+                    while ((amp = u.find("&amp;", amp)) != std::string::npos) u.replace(amp, 5, "&");
+                    if (u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0) continue;
+                    bool dup = false;
+                    for (const auto& s : seen_urls) if (s == u) { dup = true; break; }
+                    if (dup) continue;
+                    seen_urls.push_back(u);
+
+                    // Probe optional width/height near this item
+                    int iw = 0, ih = 0;
+                    size_t obj_end = arr.find('}', cp);
+                    size_t win_end = (obj_end != std::string::npos && obj_end - cp < 600) ? obj_end : std::min(arr.size(), cp + 400);
+                    std::string seg = arr.substr(cp, win_end - cp);
+                    auto find_num = [&](const char* key) -> int {
+                        size_t kp = seg.find(key);
+                        if (kp == std::string::npos) return 0;
+                        kp += std::strlen(key);
+                        while (kp < seg.size() && !std::isdigit(static_cast<unsigned char>(seg[kp]))) ++kp;
+                        return kp < seg.size() ? std::atoi(seg.c_str() + kp) : 0;
+                    };
+                    iw = find_num("width");
+                    ih = find_num("height");
+                    out += "<p><img src=\"" + u + "\"";
+                    if (iw > 0 && ih > 0) {
+                        out += " orgwidth=\"" + std::to_string(iw) + "\" orgheight=\"" + std::to_string(ih) + "\"";
+                    }
+                    out += "/></p>\n";
+                }
+            }
+        }
+    }
+
+    // 2. Extract text body from content_noencode
+    size_t cpos = html.find("content_noencode");
+    if (cpos != std::string::npos) {
+        size_t after_key = cpos + 16;
+        if (after_key < html.size() && (html[after_key] == '"' || html[after_key] == '\'')) ++after_key;
+        std::string txt = extract_js_string_after(html, after_key);
+        if (!txt.empty()) {
+            // Unescape common HTML entities if double-encoded inside JsDecode
+            auto rep_all = [&](const char* from, const char* to) {
+                size_t p = 0;
+                size_t fl = std::strlen(from), tl = std::strlen(to);
+                while ((p = txt.find(from, p)) != std::string::npos) {
+                    txt.replace(p, fl, to);
+                    p += tl;
+                }
+            };
+            rep_all("&amp;", "&");
+            rep_all("&nbsp;", " ");
+            size_t start = 0;
+            while (start < txt.size()) {
+                size_t nl = txt.find('\n', start);
+                std::string line = (nl == std::string::npos) ? txt.substr(start) : txt.substr(start, nl - start);
+                size_t b = 0, e = line.size();
+                while (b < e && (line[b] == ' ' || line[b] == '\t' || line[b] == '\r')) ++b;
+                while (e > b && (line[e - 1] == ' ' || line[e - 1] == '\t' || line[e - 1] == '\r')) --e;
+                if (e > b) {
+                    out += "<p>" + line.substr(b, e - b) + "</p>\n";
+                }
+                if (nl == std::string::npos) break;
+                start = nl + 1;
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::string& review_id,
                                          std::string& out_html, std::string* err, bool force_refresh) {
+    static constexpr const char* kMpCacheMarker = "<!--mpClean:3-->\n";
     if (review_id.empty()) {
         if (err) *err = "缺少公众号文章 reviewId";
         return false;
@@ -436,8 +627,8 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
             std::ostringstream ss;
             ss << ifs.rdbuf();
             std::string cached = ss.str();
-            if (!cached.empty()) {
-                out_html = std::move(cached);
+            if (cached.rfind("<!--mpClean:3-->", 0) == 0 && cached.size() > 18) {
+                out_html = cached.substr(cached.find('\n') + 1);
                 return true;
             }
         }
@@ -472,7 +663,7 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
         }
     }
 
-    // Slice clean article body (#js_content) to strip WeChat mobile header/footer boilerplate
+    // Slice clean article body (#js_content); if absent (WeChat 图文消息/小绿书), extract from inline script!
     size_t jc = html.find("id=\"js_content\"");
     if (jc == std::string::npos) jc = html.find("id='js_content'");
     if (jc != std::string::npos) {
@@ -490,6 +681,13 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
                 html.resize(lt != std::string::npos ? lt : sp);
             }
         }
+    } else {
+        std::string pic_post = extract_mp_picture_post(html);
+        if (!pic_post.empty()) {
+            log_info("WeReadApi", "Extracted WeChat picture-post (小绿书) HTML for " + review_id +
+                     " len=" + std::to_string(pic_post.size()));
+            html = std::move(pic_post);
+        }
     }
 
     if (html.empty()) {
@@ -499,7 +697,7 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
 
     out_html = std::move(html);
     std::ofstream ofs(cache_path);
-    if (ofs.is_open()) ofs << out_html;
+    if (ofs.is_open()) ofs << kMpCacheMarker << out_html;
     return true;
 }
 

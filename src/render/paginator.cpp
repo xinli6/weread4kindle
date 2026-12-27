@@ -438,7 +438,14 @@ std::vector<PageLayout> Paginator::paginate_blocks(const std::string& chapter_ti
                 est_h = std::max(80, static_cast<int>(std::round(blk.orig_h * sc)));
             }
             if (y + est_h > max_y && (!cur_page.lines.empty() || !cur_page.images.empty())) {
-                push_page();
+                // If this is the hero image right under the chapter title on page 1, scale it to fit remaining height
+                // instead of pushing it to page 2 and leaving a giant blank gap under the title.
+                int avail = max_y - y;
+                if (pages.empty() && cur_page.images.empty() && avail >= 240) {
+                    est_h = avail;
+                } else {
+                    push_page();
+                }
             }
             LayoutImage li;
             li.url = blk.image_url;
