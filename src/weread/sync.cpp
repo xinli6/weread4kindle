@@ -59,7 +59,8 @@ void SyncService::on_wake(int64_t now_epoch_sec) {
     sleeping_ = false;
     last_tick_sec_ = now_epoch_sec;
     last_activity_sec_ = now_epoch_sec;
-    flush_offline_queue();
+    // Do NOT block wake-up on synchronous HTTP while Wi-Fi is still reconnecting;
+    // offline_queue_ will be flushed automatically on the next sync tick.
 }
 
 void SyncService::tick(int64_t now_epoch_sec) {

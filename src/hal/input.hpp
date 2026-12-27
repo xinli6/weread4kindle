@@ -17,6 +17,7 @@ enum class EventType {
     DragEnd,      // Finger lifted after LongPress (shows highlight action bar)
     MenuToggle,
     Sleep,
+    Wake,
     Quit
 };
 

@@ -1,7 +1,9 @@
 #include "ui/app.hpp"
 #include "core/log.hpp"
 #include "render/image.hpp"
+#include <cstdlib>
 #include <ctime>
+#include <unistd.h>
 
 namespace wr {
 
@@ -55,17 +57,21 @@ int App::run() {
         InputEvent ev = input_->poll(500);
         int64_t now = static_cast<int64_t>(std::time(nullptr));
 
-        // Handle Power button: toggle book-cover lock screen wallpaper!
+        // Handle Kindle powerd sleep/wake (Power button, magnetic cover, auto-sleep)
         if (ev.type == EventType::Sleep) {
             if (!locked_) {
                 enter_lock_screen();
-            } else {
+            }
+            continue;
+        }
+        if (ev.type == EventType::Wake) {
+            if (locked_) {
                 exit_lock_screen();
             }
             continue;
         }
         if (locked_) {
-            // Ignore accidental taps / PagePress squeezes while locked
+            // Ignore accidental taps / PagePress squeezes while asleep
             continue;
         }
 
@@ -112,6 +118,14 @@ int App::run() {
                 screen_ = Screen::Reader;
                 reader_view_->open_book(chosen);
                 reader_view_->render(*canvas_, true);
+                // Pre-cache HD cover once while online so sleep wallpaper renders instantly with zero network wait
+                if (!chosen.book_id.empty() && !chosen.cover_url.empty()) {
+                    std::string cached = api_->cached_cover_path(chosen.book_id, true);
+                    if (cached.empty() || cached.find("_hd.img") == std::string::npos) {
+                        std::string hd_path;
+                        api_->fetch_cover(chosen.book_id, chosen.cover_url, hd_path, true);
+                    }
+                }
             } else {
                 shelf_view_->render(*canvas_, *display_, false);
             }
@@ -136,6 +150,14 @@ int App::run() {
                 screen_ = Screen::Reader;
                 reader_view_->open_book(chosen);
                 reader_view_->render(*canvas_, true);
+                // Pre-cache HD cover once while online so sleep wallpaper renders instantly with zero network wait
+                if (!chosen.book_id.empty() && !chosen.cover_url.empty()) {
+                    std::string cached = api_->cached_cover_path(chosen.book_id, true);
+                    if (cached.empty() || cached.find("_hd.img") == std::string::npos) {
+                        std::string hd_path;
+                        api_->fetch_cover(chosen.book_id, chosen.cover_url, hd_path, true);
+                    }
+                }
             } else {
                 search_view_->render(*canvas_, *display_, false);
             }
@@ -186,9 +208,10 @@ void App::enter_lock_screen() {
     locked_ = true;
     int64_t now = static_cast<int64_t>(std::time(nullptr));
 
-    // Save & turn off frontlight immediately for instant tactile feedback
+#ifndef TARGET_KINDLE
     saved_frontlight_ = display_->get_frontlight();
     if (saved_frontlight_ > 0) display_->set_frontlight(0);
+#endif
 
     const int W = canvas_->width();
     const int H = canvas_->height();
@@ -202,15 +225,9 @@ void App::enter_lock_screen() {
         ? reader_view_->current_book() : last_read_book_;
 
     bool drew_cover = false;
-    if (!book.book_id.empty() && !book.cover_url.empty()) {
-        // Prefer already-cached HD cover (zero network wait!), otherwise fetch HD cover
+    if (!book.book_id.empty()) {
+        // Local cache ONLY during suspend (zero network stall while Wi-Fi is powering down!)
         std::string cover_path = api_->cached_cover_path(book.book_id, true);
-        if (cover_path.empty() || cover_path.find("_hd.img") == std::string::npos) {
-            std::string hd_path;
-            if (api_->fetch_cover(book.book_id, book.cover_url, hd_path, true)) {
-                cover_path = hd_path;
-            }
-        }
         GrayImage gi;
         if (!cover_path.empty() && load_eink_image(cover_path, W, H, gi, ImageFitMode::Cover)) {
             canvas_->blit_gray(0, 0, gi.width, gi.height, gi.pixels.data());
@@ -236,18 +253,23 @@ void App::enter_lock_screen() {
 
     // Sync reading progress & pause timer AFTER the wallpaper is already displayed
     sync_->on_sleep(now);
-    log_info("App", "Entered book-cover lock screen for: " + book.title);
+    log_info("App", "Entered book-cover deep sleep for: " + book.title);
 }
 
 void App::exit_lock_screen() {
     locked_ = false;
     int64_t now = static_cast<int64_t>(std::time(nullptr));
+
+#ifdef TARGET_KINDLE
+    // Brief settle delay so EPDC/HWTCON controller finishes hardware resume before first flash
+    ::usleep(150000);
+#else
     if (saved_frontlight_ > 0) {
         display_->set_frontlight(saved_frontlight_);
     }
-    sync_->on_wake(now);
+#endif
 
-    // Full clean redraw of active screen
+    // Full clean redraw of active screen FIRST (instant wake-up, zero network wait!)
     if (screen_ == Screen::Reader) {
         reader_view_->render(*canvas_, true);
     } else if (screen_ == Screen::Shelf) {
@@ -259,7 +281,9 @@ void App::exit_lock_screen() {
     } else {
         login_view_->render(*canvas_, *display_, true);
     }
-    log_info("App", "Exited lock screen");
+
+    sync_->on_wake(now);
+    log_info("App", "Woke up from deep sleep");
 }
 
 } // namespace wr

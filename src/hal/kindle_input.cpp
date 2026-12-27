@@ -6,12 +6,15 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -24,6 +27,36 @@ constexpr int VOYAGE_KEY_PAGEDOWN = 109; // KEY_PAGEDOWN (fsr_keypad)
 constexpr int OASIS_KEY_NEXT      = 191; // KEY_F21 (Kindle Oasis / legacy)
 constexpr int OASIS_KEY_PREV      = 193; // KEY_F23 (Kindle Oasis / legacy)
 constexpr int VOYAGE_KEY_POWER    = 116; // KEY_POWER
+
+constexpr size_t kBitsPerLong = sizeof(unsigned long) * 8;
+inline bool test_ev_bit(const unsigned long* bits, int bit) {
+    return (bits[bit / kBitsPerLong] & (1UL << (bit % kBitsPerLong))) != 0;
+}
+
+// Fire-and-forget non-blocking lipc-set-prop -i com.lab126.powerd <prop> <val>
+// Uses double-fork so there is zero blocking and zero zombie process accumulation.
+void spawn_powerd_int_prop(const char* prop, int val) {
+    pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t grand = ::fork();
+        if (grand == 0) {
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDIN_FILENO);
+                ::dup2(devnull, STDOUT_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) ::close(devnull);
+            }
+            char vbuf[24];
+            std::snprintf(vbuf, sizeof(vbuf), "%d", val);
+            ::execlp("lipc-set-prop", "lipc-set-prop", "-i", "com.lab126.powerd", prop, vbuf, nullptr);
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    ::waitpid(pid, nullptr, 0);
+}
 
 // Kindle Voyage edge cold spots next to PagePress bezels (prevents accidental edge touch when squeezing)
 bool is_voyage_cold_spot(int x, int y) {
@@ -65,6 +98,10 @@ public:
         screen_w_ = screen_w;
         screen_h_ = screen_h;
 
+        // Start Kindle powerd LIPC monitor for true deep sleep / wake (Power button,
+        // magnetic Hall cover, and native inactivity auto-sleep).
+        start_powerd_monitor();
+
         for (int i = 0; i < 16; ++i) {
             std::string path = "/dev/input/event" + std::to_string(i);
             int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
@@ -85,6 +122,23 @@ public:
                 continue;
             }
 
+            unsigned long key_bits[(KEY_MAX / kBitsPerLong) + 1] = {};
+            unsigned long sw_bits[(SW_MAX / kBitsPerLong) + 1] = {};
+            ::ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits);
+            ::ioctl(fd, EVIOCGBIT(EV_SW, sizeof(sw_bits)), sw_bits);
+
+            bool has_power_key = test_ev_bit(key_bits, VOYAGE_KEY_POWER) ||
+                                 low_name.find("pwr") != std::string::npos ||
+                                 low_name.find("power") != std::string::npos ||
+                                 low_name.find("onkey") != std::string::npos;
+            bool has_lid_switch = test_ev_bit(sw_bits, SW_LID) ||
+                                  low_name.find("hall") != std::string::npos ||
+                                  low_name.find("lid") != std::string::npos;
+            bool has_page_keys = test_ev_bit(key_bits, VOYAGE_KEY_PAGEUP) ||
+                                 test_ev_bit(key_bits, VOYAGE_KEY_PAGEDOWN) ||
+                                 test_ev_bit(key_bits, OASIS_KEY_NEXT) ||
+                                 test_ev_bit(key_bits, OASIS_KEY_PREV);
+
             DeviceNode node;
             node.fd = fd;
             node.name = dev_name;
@@ -92,14 +146,10 @@ public:
             if (low_name.find("fsr") != std::string::npos) {
                 node.is_pagepress = true;
                 has_voyage_fsr_ = true;
-            } else if (low_name.find("keypad") != std::string::npos ||
-                       low_name.find("gpio-keys") != std::string::npos ||
-                       low_name.find("mtk-kpd") != std::string::npos ||
-                       low_name.find("pmic") != std::string::npos ||
-                       low_name.find("pwr") != std::string::npos ||
-                       low_name.find("power") != std::string::npos ||
-                       low_name.find("bd718") != std::string::npos ||
-                       low_name.find("max77") != std::string::npos) {
+            } else if (has_page_keys) {
+                node.is_pagepress = true;
+            } else if (lipc_fd_ < 0 && has_power_key) {
+                // Fallback only if lipc-wait-event monitor could not start
                 node.is_pagepress = true;
             }
 
@@ -123,15 +173,17 @@ public:
             }
 
             if (node.is_touch || node.is_pagepress) {
-                // Exclusively grab touch/PagePress devices in the Linux kernel so Amazon UI/Xorg
-                // can NEVER receive touch-through taps while WeRead4Kindle is active.
-                if (::ioctl(fd, EVIOCGRAB, 1) == 0) {
+                // Exclusively grab touch and pure PagePress devices so Amazon UI/Xorg
+                // never receives touch-through taps. NEVER grab power-button or Hall-cover
+                // devices so Kindle powerd can handle true hardware deep sleep & cover wake!
+                bool should_grab = node.is_touch || (!has_power_key && !has_lid_switch);
+                if (should_grab && ::ioctl(fd, EVIOCGRAB, 1) == 0) {
                     node.grabbed = true;
                 }
                 log_info("KindleInput", "Opened " + path + " (" + dev_name + ")" +
                          (node.is_touch ? " [TOUCH]" : "") +
                          (node.is_pagepress ? " [KEYS/PAGEPRESS]" : "") +
-                         (node.grabbed ? " [GRABBED]" : ""));
+                         (node.grabbed ? " [GRABBED]" : " [SHARED]"));
                 devices_.push_back(node);
             } else {
                 ::close(fd);
@@ -141,6 +193,7 @@ public:
     }
 
     void shutdown() override {
+        stop_powerd_monitor();
         for (auto& d : devices_) {
             if (d.fd >= 0) {
                 if (d.grabbed) ::ioctl(d.fd, EVIOCGRAB, 0);
@@ -151,15 +204,23 @@ public:
     }
 
     InputEvent poll(int timeout_ms) override {
-        if (devices_.empty()) {
+        // First drain any already-buffered powerd LIPC event line
+        InputEvent lipc_ev = pop_lipc_event();
+        if (lipc_ev.type != EventType::None) return lipc_ev;
+
+        if (devices_.empty() && lipc_fd_ < 0) {
             ::usleep(static_cast<useconds_t>(timeout_ms * 1000));
             return {};
         }
 
         std::vector<pollfd> pfds;
-        pfds.reserve(devices_.size());
+        pfds.reserve(devices_.size() + (lipc_fd_ >= 0 ? 1 : 0));
         for (const auto& d : devices_) {
             pfds.push_back({d.fd, POLLIN, 0});
+        }
+        const size_t lipc_idx = pfds.size();
+        if (lipc_fd_ >= 0) {
+            pfds.push_back({lipc_fd_, POLLIN, 0});
         }
 
         int eff_timeout = timeout_ms;
@@ -178,6 +239,7 @@ public:
                         last_drag_emit_ms_ = now_ms();
                         last_drag_x_ = cur_x_;
                         last_drag_y_ = cur_y_;
+                        notify_powerd_activity();
                         return {EventType::LongPress, cur_x_, cur_y_};
                     }
                 }
@@ -185,18 +247,114 @@ public:
             return {};
         }
 
+        // Check powerd LIPC events first (highest priority for sleep/wake)
+        if (lipc_fd_ >= 0 && (pfds[lipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char buf[256];
+            ssize_t n;
+            bool eof = false;
+            while ((n = ::read(lipc_fd_, buf, sizeof(buf))) > 0) {
+                lipc_buf_.append(buf, static_cast<size_t>(n));
+            }
+            if (n == 0 || (pfds[lipc_idx].revents & (POLLHUP | POLLERR))) {
+                eof = true;
+            }
+            lipc_ev = pop_lipc_event();
+            if (eof) {
+                log_warn("KindleInput", "powerd LIPC monitor pipe closed unexpectedly");
+                stop_powerd_monitor();
+            }
+            if (lipc_ev.type != EventType::None) return lipc_ev;
+        }
+
         for (size_t i = 0; i < devices_.size(); ++i) {
             if (!(pfds[i].revents & POLLIN)) continue;
             input_event ev{};
             while (::read(devices_[i].fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
                 InputEvent out = handle_ev(devices_[i], ev);
-                if (out.type != EventType::None) return out;
+                if (out.type != EventType::None) {
+                    if (out.type != EventType::Sleep && out.type != EventType::Wake) {
+                        notify_powerd_activity();
+                    }
+                    return out;
+                }
             }
         }
         return {};
     }
 
 private:
+    void start_powerd_monitor() {
+        int fds[2];
+        if (::pipe(fds) != 0) return;
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            return;
+        }
+        if (pid == 0) {
+            ::close(fds[0]);
+            ::dup2(fds[1], STDOUT_FILENO);
+            ::close(fds[1]);
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDIN_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) ::close(devnull);
+            }
+            ::execlp("lipc-wait-event", "lipc-wait-event", "-m",
+                     "com.lab126.powerd", "goingToScreenSaver,outOfScreenSaver", nullptr);
+            ::_exit(127);
+        }
+        ::close(fds[1]);
+        int flags = ::fcntl(fds[0], F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+        lipc_fd_ = fds[0];
+        lipc_pid_ = pid;
+        log_info("KindleInput", "Started powerd LIPC sleep/wake monitor (pid=" + std::to_string(pid) + ")");
+    }
+
+    void stop_powerd_monitor() {
+        if (lipc_fd_ >= 0) {
+            ::close(lipc_fd_);
+            lipc_fd_ = -1;
+        }
+        if (lipc_pid_ > 0) {
+            ::kill(lipc_pid_, SIGTERM);
+            ::waitpid(lipc_pid_, nullptr, 0);
+            lipc_pid_ = -1;
+        }
+        lipc_buf_.clear();
+    }
+
+    InputEvent pop_lipc_event() {
+        size_t nl;
+        while ((nl = lipc_buf_.find('\n')) != std::string::npos) {
+            std::string line = lipc_buf_.substr(0, nl);
+            lipc_buf_.erase(0, nl + 1);
+            if (line.find("goingToScreenSaver") != std::string::npos) {
+                log_info("KindleInput", "powerd event: goingToScreenSaver");
+                return {EventType::Sleep, 0, 0};
+            }
+            if (line.find("outOfScreenSaver") != std::string::npos) {
+                log_info("KindleInput", "powerd event: outOfScreenSaver");
+                return {EventType::Wake, 0, 0};
+            }
+        }
+        return {};
+    }
+
+    void notify_powerd_activity() {
+        if (lipc_fd_ < 0) return;
+        int64_t t = now_ms();
+        // Reset Kindle powerd T1 inactivity timer at most once every 30 seconds
+        // so grabbed touch/PagePress input keeps the device awake while reading,
+        // while allowing native auto-sleep when idle.
+        if (t - last_powerd_ping_ms_ >= 30000) {
+            last_powerd_ping_ms_ = t;
+            spawn_powerd_int_prop("touchScreenSaverTimeout", 1);
+        }
+    }
     InputEvent handle_ev(const DeviceNode& dev, const input_event& ev) {
         if (ev.type == EV_KEY) {
             // Only trigger on key-down (value == 1), ignore auto-repeat (2) and release (0)
@@ -213,6 +371,9 @@ private:
                     return {EventType::PrevPage, 0, 0};
                 }
                 if (ev.code == VOYAGE_KEY_POWER) {
+                    // When powerd LIPC monitor is active, let powerd own Power button
+                    // so it triggers true hardware suspend-to-RAM via goingToScreenSaver.
+                    if (lipc_fd_ >= 0) return {};
                     if (t - last_power_ms_ < 500) return {};
                     last_power_ms_ = t;
                     return {EventType::Sleep, 0, 0};
@@ -302,6 +463,10 @@ private:
     int screen_h_ = 1448;
     std::vector<DeviceNode> devices_;
     bool has_voyage_fsr_ = false;
+    int lipc_fd_ = -1;
+    pid_t lipc_pid_ = -1;
+    std::string lipc_buf_;
+    int64_t last_powerd_ping_ms_ = 0;
     int64_t last_key_ms_ = 0;
     int64_t last_power_ms_ = 0;
     bool touch_active_ = false;

@@ -34,8 +34,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Prevent Kindle screensaver while reading & stop X11 key repeat (fixes Voyage PagePress double-turn)
-lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null &
+# Allow native Kindle powerd deep sleep (we monitor goingToScreenSaver/outOfScreenSaver in-app)
+# and stop X11 key repeat (fixes Voyage PagePress double-turn)
+lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
 if command -v xset >/dev/null 2>&1; then
     DISPLAY=:0 xset r off 2>/dev/null &
 fi
@@ -45,9 +46,10 @@ lipc-set-prop com.lab126.deviced fsrkeypadEnable 1 2>/dev/null &
 lipc-set-prop com.lab126.deviced fsrkeypadPrevEnable 1 2>/dev/null &
 lipc-set-prop com.lab126.deviced fsrkeypadNextEnable 1 2>/dev/null &
 
-# Pause Amazon UI (cvm, awesome, pillowd, kb) directly — Kindle 5.13.x uses Upstart, not /etc/init.d/framework!
-# Pausing these stops Xorg/awesome from stealing top-bar taps or restoring stale fb0 rects.
-killall -STOP cvm awesome pillowd kb 2>/dev/null || true
+# Pause awesome/pillowd/kb so Xorg/status-bar/native-screensaver cannot draw over our fb0.
+# IMPORTANT: Keep cvm running! powerd queries com.lab126.kaf (cvm) "frameworkStarted"
+# on every Power button press — if cvm is SIGSTOP'd, powerd times out after 10s and refuses to sleep!
+killall -STOP awesome pillowd kb 2>/dev/null || true
 
 # Copy binary to /tmp so it executes cleanly even if /mnt/us (FAT32) lacks exec permissions
 RUN_BIN="/tmp/weread4kindle"
