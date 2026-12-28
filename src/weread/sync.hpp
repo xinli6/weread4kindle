@@ -43,6 +43,8 @@ public:
     int total_session_seconds() const { return total_session_sec_; }
     int pending_queue_size() const { return static_cast<int>(offline_queue_.size()); }
     const std::string& last_sync_status() const { return last_status_; }
+    bool get_queued_position(const std::string& book_id, int& out_chapter_uid,
+                             int& out_chapter_offset, int& out_progress_pct) const;
 
 private:
     bool send_record(const SyncRecord& rec);

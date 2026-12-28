@@ -177,9 +177,36 @@ HttpResponse HttpClient::post_json(const std::string& url, const std::string& js
     return request("POST", url, json_body, extra_headers);
 }
 
+bool HttpClient::has_network_route() {
+#ifdef TARGET_KINDLE
+    std::ifstream ifs("/proc/net/route");
+    if (!ifs.is_open()) return true;
+    std::string line;
+    std::getline(ifs, line); // header
+    while (std::getline(ifs, line)) {
+        std::istringstream iss(line);
+        std::string iface, dest, gw;
+        unsigned int flags = 0;
+        if (iss >> iface >> dest >> gw >> std::hex >> flags) {
+            // Default IPv4 route (00000000) with RTF_UP (0x1) on a non-loopback interface
+            if (iface != "lo" && dest == "00000000" && (flags & 0x1u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
 HttpResponse HttpClient::request(const std::string& method, const std::string& url,
                                  const std::string& body, const std::map<std::string, std::string>& extra_headers) {
     HttpResponse resp;
+    if (!has_network_route()) {
+        resp.error = "offline (no network route)";
+        return resp;
+    }
     // Thread-local persistent CURL* handle keeps TCP + mbedTLS sessions alive across requests!
     // Cuts per-request latency on Kindle Voyage ARMv7 from ~1200ms down to ~80ms.
     struct ThreadCurl {
@@ -271,6 +298,10 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& u
 bool HttpClient::download_file(const std::string& url, const std::string& dest_path,
                                const ProgressCb& progress_cb, std::string* err,
                                const std::map<std::string, std::string>& extra_headers) {
+    if (!has_network_route()) {
+        if (err) *err = "offline (no network route)";
+        return false;
+    }
     FILE* fp = std::fopen(dest_path.c_str(), "wb");
     if (!fp) {
         if (err) *err = "Cannot open file for writing: " + dest_path;

@@ -120,6 +120,14 @@ bool ReaderView::open_book(const BookItem& book) {
             target_offset = prog.chapter_offset;
             book_.progress_pct = prog.progress_pct;
         }
+    } else {
+        // Offline fallback: resume exact last locally-read position from sync_queue.json if present
+        int q_uid = 0, q_off = 0, q_pct = 0;
+        if (sync_.get_queued_position(book_.book_id, q_uid, q_off, q_pct)) {
+            target_uid = q_uid;
+            target_offset = q_off;
+            book_.progress_pct = q_pct;
+        }
     }
 
     int start_idx = 0;
@@ -184,9 +192,9 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
     if (jump_to_end && !pages_.empty()) {
         cur_page_ = static_cast<int>(pages_.size()) - 1;
     } else if (target_offset > 0 && !pages_.empty()) {
-        cur_page_ = 0;
+        cur_page_ = static_cast<int>(pages_.size()) - 1;
         for (size_t i = 0; i < pages_.size(); ++i) {
-            if (static_cast<int>(pages_[i].end_char_offset) >= target_offset) {
+            if (static_cast<int>(pages_[i].end_char_offset) > target_offset) {
                 cur_page_ = static_cast<int>(i);
                 break;
             }

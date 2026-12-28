@@ -30,6 +30,10 @@ public:
     HttpResponse post_json(const std::string& url, const std::string& json_body,
                            const std::map<std::string, std::string>& extra_headers = {});
 
+    // Fast (<0.1ms) check via /proc/net/route on Kindle to detect airplane mode / Wi-Fi off
+    // so offline book opening never stalls waiting on curl DNS/TCP timeouts.
+    static bool has_network_route();
+
     // Stream large file directly to disk with low RAM usage; progress_cb returns false to abort.
     using ProgressCb = std::function<bool(int64_t dl_now, int64_t dl_total)>;
     bool download_file(const std::string& url, const std::string& dest_path,

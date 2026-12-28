@@ -713,8 +713,6 @@ bool WeReadApi::fetch_chapters(const std::string& book_id, std::vector<ChapterIn
     req["bookIds"] = std::move(ids);
 
     std::string meta_file = chapters_meta_path(book_id);
-    std::string payload = req.dump();
-    auto r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
     std::string raw_json;
     bool from_cache = false;
     bool session_expired = false;
@@ -730,17 +728,9 @@ bool WeReadApi::fetch_chapters(const std::string& book_id, std::vector<ChapterIn
     };
 
     Json j;
-    bool ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
-    if (!ok_net && session_expired && try_renew_session()) {
-        session_expired = false;
-        r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
-        ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
-    }
-
-    if (ok_net) {
-        raw_json = r.body;
-    } else {
-        // Fallback to locally cached chapters.json so offline/downloaded books ALWAYS open!
+    // Cache-first for regular published books: chapter list is immutable once downloaded,
+    // so opening an offline/cached book skips the chapterInfos network round-trip completely!
+    {
         std::ifstream ifs(meta_file);
         if (ifs.is_open()) {
             std::ostringstream ss;
@@ -749,10 +739,23 @@ bool WeReadApi::fetch_chapters(const std::string& book_id, std::vector<ChapterIn
             if (is_valid_chapters_json(cached, j)) {
                 raw_json = std::move(cached);
                 from_cache = true;
-                log_info("WeReadApi", "Loaded chapters.json from local cache for " + book_id);
+                log_info("WeReadApi", "Fast-loaded chapters.json from local cache for " + book_id);
             }
         }
-        if (!from_cache) {
+    }
+
+    if (!from_cache) {
+        std::string payload = req.dump();
+        auto r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
+        bool ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
+        if (!ok_net && session_expired && try_renew_session()) {
+            session_expired = false;
+            r = http_.post_json("https://weread.qq.com/web/book/chapterInfos", payload);
+            ok_net = (r.ok() && is_valid_chapters_json(r.body, j));
+        }
+        if (ok_net) {
+            raw_json = r.body;
+        } else {
             if (err) {
                 if (session_expired) *err = "登录已过期(-2012)，请返回书架点击刷新或重新登录";
                 else *err = "chapterInfos failed: " + (r.error.empty() ? ("HTTP " + std::to_string(r.status_code)) : r.error);

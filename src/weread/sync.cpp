@@ -140,6 +140,19 @@ int SyncService::flush_offline_queue() {
     return sent;
 }
 
+bool SyncService::get_queued_position(const std::string& book_id, int& out_chapter_uid,
+                                      int& out_chapter_offset, int& out_progress_pct) const {
+    for (auto it = offline_queue_.rbegin(); it != offline_queue_.rend(); ++it) {
+        if (it->book_id == book_id && it->chapter_uid > 0) {
+            out_chapter_uid = it->chapter_uid;
+            out_chapter_offset = it->chapter_offset;
+            out_progress_pct = it->progress_pct;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool SyncService::send_record(const SyncRecord& rec) {
     static const std::string kUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
