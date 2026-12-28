@@ -21,6 +21,7 @@ struct BookItem {
     int chapter_uid = 0;
     int chapter_idx = 0;
     int chapter_offset = 0;
+    int64_t reading_time_sec = 0;
     int64_t read_update_time = 0;
 };
 
@@ -103,6 +104,23 @@ struct UpdateInfo {
     bool has_update = false;
 };
 
+struct CategoryStat {
+    std::string title;          // categoryTitle (or parentCategoryTitle)
+    int64_t reading_time_sec = 0;
+    int reading_count = 0;      // number of books read in this category
+    double weight = 0.0;        // val (normalized preference score)
+};
+
+struct ReadingStats {
+    std::string mode;                // "overall", "annually", "monthly", "weekly"
+    int64_t total_read_sec = 0;      // totalReadTime (seconds)
+    int read_days = 0;               // readDays (valid reading days)
+    int64_t day_avg_sec = 0;         // dayAverageReadTime (seconds)
+    std::vector<BookItem> top_books; // readLongest (up to 10 books, sorted descending)
+    std::vector<CategoryStat> categories; // preferCategory (up to 8 categories)
+    bool from_official_api = false;
+};
+
 class WeReadApi {
 public:
     WeReadApi(HttpClient& http, const AppConfig& cfg);
@@ -167,6 +185,10 @@ public:
     // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally
     bool fetch_user_profile(UserProfile& out, std::string* err = nullptr);
     bool fetch_avatar(const std::string& user_vid, const std::string& avatar_url, std::string& out_local_path);
+
+    // Official WeRead Agent Gateway /readdata/detail (requires cfg_.weread_api_key or explicit override)
+    bool fetch_reading_stats(const std::string& mode, ReadingStats& out, std::string* err = nullptr,
+                             const std::string& api_key_override = "");
 
     // OTA wireless self-update via GitHub Releases (supports both public & private repos via config.json github_token)
     bool check_app_update(const std::string& current_version, UpdateInfo& out, std::string* err = nullptr);

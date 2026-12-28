@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 
 namespace wr {
@@ -384,7 +385,16 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         const int W = display_.width();
         const int nav_y = H - 184;
         const int bar_y = H - 112;
+        const int view_w = W - 16;
         const int view_h = nav_y - 16;
+
+        auto close_viewer = [&]() {
+            panel_ = PanelMode::None;
+            viewer_cached_img_ = GrayImage{};
+            viewer_cache_key_.clear();
+            turns_since_full_ = cfg_.full_refresh_every;
+            dirty_ = true;
+        };
 
         auto step_image = [&](int delta) -> bool {
             int next_idx = viewer_img_idx_ + delta;
@@ -392,7 +402,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 viewer_img_idx_ = next_idx;
                 viewer_img_url_ = viewer_img_urls_[static_cast<size_t>(viewer_img_idx_)];
                 viewer_rotation_ = 0;
+                viewer_fit_width_ = false;
+                viewer_zoom_pct_ = 100;
+                viewer_scroll_x_ = 0;
                 viewer_scroll_y_ = 0;
+                viewer_center_pan_ = false;
+                viewer_img_total_w_ = 0;
                 viewer_img_total_h_ = 0;
                 dirty_ = true;
                 return true;
@@ -400,12 +415,28 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return false;
         };
 
+        auto pan_xy = [&](int dx_sign, int dy_sign) -> bool {
+            int max_sx = std::max(0, viewer_img_total_w_ - view_w);
+            int max_sy = std::max(0, viewer_img_total_h_ - view_h);
+            int step_x = std::max(140, view_w * 55 / 100);
+            int step_y = std::max(140, view_h * 55 / 100);
+            int nx = std::clamp(viewer_scroll_x_ + dx_sign * step_x, 0, max_sx);
+            int ny = std::clamp(viewer_scroll_y_ + dy_sign * step_y, 0, max_sy);
+            if (nx != viewer_scroll_x_ || ny != viewer_scroll_y_) {
+                viewer_scroll_x_ = nx;
+                viewer_scroll_y_ = ny;
+                dirty_ = true;
+                return true;
+            }
+            return false;
+        };
+
         auto scroll_or_step = [&](int delta) {
-            int max_scroll = std::max(0, viewer_img_total_h_ - view_h);
-            int step = std::max(120, view_h * 80 / 100);
-            if (viewer_fit_width_ && max_scroll > 0) {
-                if (delta > 0 && viewer_scroll_y_ < max_scroll) {
-                    viewer_scroll_y_ = std::min(max_scroll, viewer_scroll_y_ + step);
+            int max_sy = std::max(0, viewer_img_total_h_ - view_h);
+            int step = std::max(120, view_h * 75 / 100);
+            if ((viewer_fit_width_ || viewer_zoom_pct_ > 100) && max_sy > 0) {
+                if (delta > 0 && viewer_scroll_y_ < max_sy) {
+                    viewer_scroll_y_ = std::min(max_sy, viewer_scroll_y_ + step);
                     dirty_ = true;
                     return;
                 }
@@ -418,36 +449,69 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             step_image(delta);
         };
 
-        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
+        // 4-way swipe panning when zoomed / tall; otherwise flip prev/next image
+        if (ev.type == EventType::SwipeUp) {
+            pan_xy(0, 1);
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::SwipeDown) {
+            pan_xy(0, -1);
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::SwipeLeft) {
+            if (viewer_zoom_pct_ > 100 && viewer_img_total_w_ > view_w) {
+                pan_xy(1, 0);
+            } else {
+                scroll_or_step(1);
+            }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::SwipeRight) {
+            if (viewer_zoom_pct_ > 100 && viewer_img_total_w_ > view_w) {
+                pan_xy(-1, 0);
+            } else {
+                scroll_or_step(-1);
+            }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::PrevPage) {
             scroll_or_step(-1);
             return ReaderAction::None;
         }
-        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
+        if (ev.type == EventType::NextPage) {
             scroll_or_step(1);
             return ReaderAction::None;
         }
         if (ev.type == EventType::MenuToggle) {
-            panel_ = PanelMode::None;
-            turns_since_full_ = cfg_.full_refresh_every;
-            dirty_ = true;
+            close_viewer();
             return ReaderAction::None;
         }
         if (ev.type == EventType::Tap) {
             if (ev.y >= bar_y) {
+                // Bottom 5-column action bar: [ 适应宽度 ] | [ 1.5x ] | [ 2x ] | [ 增强对比 ] | [ 关闭 ]
                 int col = std::clamp(ev.x * 5 / W, 0, 4);
                 if (col == 0) {
-                    viewer_rotation_ = (viewer_rotation_ + 270) % 360;
+                    viewer_fit_width_ = !viewer_fit_width_;
+                    viewer_zoom_pct_ = 100;
+                    viewer_scroll_x_ = 0;
                     viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = false;
                     dirty_ = true;
                     return ReaderAction::None;
                 } else if (col == 1) {
-                    viewer_rotation_ = (viewer_rotation_ + 90) % 360;
+                    viewer_zoom_pct_ = (viewer_zoom_pct_ == 150) ? 100 : 150;
+                    viewer_fit_width_ = false;
+                    viewer_scroll_x_ = 0;
                     viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = (viewer_zoom_pct_ > 100);
                     dirty_ = true;
                     return ReaderAction::None;
                 } else if (col == 2) {
-                    viewer_fit_width_ = !viewer_fit_width_;
+                    viewer_zoom_pct_ = (viewer_zoom_pct_ == 200) ? 100 : 200;
+                    viewer_fit_width_ = false;
+                    viewer_scroll_x_ = 0;
                     viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = (viewer_zoom_pct_ > 100);
                     dirty_ = true;
                     return ReaderAction::None;
                 } else if (col == 3) {
@@ -456,17 +520,39 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     return ReaderAction::None;
                 }
                 // col == 4: [关闭]
-                panel_ = PanelMode::None;
-                turns_since_full_ = cfg_.full_refresh_every;
-                dirty_ = true;
+                close_viewer();
                 return ReaderAction::None;
             }
             if (ev.y >= nav_y) {
-                if (ev.x < W / 3) step_image(-1);
-                else if (ev.x > (W * 2) / 3) step_image(1);
+                // Upper strip: [ ‹ 上一张 ] [ ↺ 左旋 ]   第 X / Y 张   [ ↻ 右旋 ] [ 下一张 › ]
+                if (ev.x < W * 23 / 100) {
+                    step_image(-1);
+                } else if (ev.x < W * 38 / 100) {
+                    viewer_rotation_ = (viewer_rotation_ + 270) % 360;
+                    viewer_scroll_x_ = 0;
+                    viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = (viewer_zoom_pct_ > 100);
+                    dirty_ = true;
+                } else if (ev.x > W * 77 / 100) {
+                    step_image(1);
+                } else if (ev.x > W * 62 / 100) {
+                    viewer_rotation_ = (viewer_rotation_ + 90) % 360;
+                    viewer_scroll_x_ = 0;
+                    viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = (viewer_zoom_pct_ > 100);
+                    dirty_ = true;
+                }
                 return ReaderAction::None;
             }
-            // In FitWidth tall-image mode, tapping top/bottom 25% scrolls up/down
+            // When zoomed > 100%, tapping top/bottom/left/right edges pans smoothly
+            if (viewer_zoom_pct_ > 100) {
+                if (ev.y < view_h * 24 / 100) { pan_xy(0, -1); return ReaderAction::None; }
+                if (ev.y > view_h * 76 / 100) { pan_xy(0, 1); return ReaderAction::None; }
+                if (ev.x < W * 24 / 100) { pan_xy(-1, 0); return ReaderAction::None; }
+                if (ev.x > W * 76 / 100) { pan_xy(1, 0); return ReaderAction::None; }
+                return ReaderAction::None;
+            }
+            // In FitWidth tall-image mode, tapping top/bottom 28% scrolls up/down
             if (viewer_fit_width_ && viewer_img_total_h_ > view_h) {
                 if (ev.y < view_h * 28 / 100) { scroll_or_step(-1); return ReaderAction::None; }
                 if (ev.y > view_h * 72 / 100) { scroll_or_step(1); return ReaderAction::None; }
@@ -474,9 +560,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             // Tapping left/right edge flips prev/next; tapping center closes viewer
             if (ev.x < W * 22 / 100 && step_image(-1)) return ReaderAction::None;
             if (ev.x > W * 78 / 100 && step_image(1)) return ReaderAction::None;
-            panel_ = PanelMode::None;
-            turns_since_full_ = cfg_.full_refresh_every;
-            dirty_ = true;
+            close_viewer();
             return ReaderAction::None;
         }
         return ReaderAction::None;
@@ -1128,8 +1212,13 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     viewer_rotation_ = 0;
                     viewer_high_contrast_ = false;
                     viewer_fit_width_ = false;
+                    viewer_zoom_pct_ = 100;
+                    viewer_scroll_x_ = 0;
                     viewer_scroll_y_ = 0;
+                    viewer_center_pan_ = false;
+                    viewer_img_total_w_ = 0;
                     viewer_img_total_h_ = 0;
+                    viewer_cache_key_.clear();
                     panel_ = PanelMode::ImageViewer;
                     dirty_ = true;
                     return ReaderAction::None;
@@ -1851,64 +1940,153 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     }
 }
 
+namespace {
+// Crisp vector circular rotate icon (counter-clockwise or clockwise) drawn directly on Canvas
+void draw_rotate_icon(Canvas& canvas, int cx, int cy, int r, bool clockwise) {
+    // Draw 270-degree arc (3px thick) leaving an opening at the top-left/top-right for the arrow
+    const double start_deg = clockwise ? -55.0 : -125.0;
+    const double end_deg   = clockwise ? 225.0 : 125.0; //Wait: let's sweep cleanly
+    (void)start_deg; (void)end_deg;
+    for (int deg = 0; deg < 265; deg += 2) {
+        double a_deg = clockwise ? (-65.0 - deg) : (-115.0 + deg);
+        double rad = a_deg * 3.14159265358979 / 180.0;
+        for (int dr = -1; dr <= 1; ++dr) {
+            int px = cx + static_cast<int>(std::round((r + dr) * std::cos(rad)));
+            int py = cy + static_cast<int>(std::round((r + dr) * std::sin(rad)));
+            canvas.fill_rect(px, py, 2, 2, 0);
+        }
+    }
+    // Crisp triangular arrowhead at the leading tip of the arc
+    double tip_deg = clockwise ? -60.0 : -120.0;
+    double rad = tip_deg * 3.14159265358979 / 180.0;
+    int tx = cx + static_cast<int>(std::round(r * std::cos(rad)));
+    int ty = cy + static_cast<int>(std::round(r * std::sin(rad)));
+    // Draw bold 9px arrowhead pointing along tangent
+    int dir = clockwise ? 1 : -1;
+    for (int k = 0; k <= 8; ++k) {
+        canvas.fill_rect(tx - dir * k, ty - k / 2, 2, 2, 0);
+        canvas.fill_rect(tx - dir * (k / 2), ty + k / 2, 2, 2, 0);
+    }
+    canvas.fill_rect(tx - dir * 2, ty - 2, 5, 5, 0);
+}
+} // namespace
+
 void ReaderView::render_image_viewer(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
     const int nav_h = 72;
     const int bar_h = 112;
     const int bottom_h = nav_h + bar_h;
+    const int view_w = W - 16;
     const int view_h = H - bottom_h - 16;
     canvas.clear(255);
 
-    std::string img_path;
-    GrayImage gi;
-    ImageFitMode fit_mode = viewer_fit_width_ ? ImageFitMode::FitWidth : ImageFitMode::Contain;
-    int target_w = viewer_fit_width_ ? (W - 16) : (W - 24);
-    int target_h = viewer_fit_width_ ? view_h : (H - bottom_h - 24);
-
-    if (api_.fetch_image(book_.book_id, viewer_img_url_, img_path) &&
-        load_eink_image(img_path, target_w, target_h, gi, fit_mode,
-                        viewer_rotation_, true, viewer_high_contrast_)) {
-        viewer_img_total_h_ = gi.height;
-        int dx = (W - gi.width) / 2;
-        if (gi.height <= view_h) {
-            viewer_scroll_y_ = 0;
-            int dy = (H - bottom_h - gi.height) / 2;
-            canvas.blit_gray(dx, dy, gi.width, gi.height, gi.pixels.data());
+    std::string cache_key = viewer_img_url_ + "|" + std::to_string(viewer_rotation_) + "|" +
+                            (viewer_fit_width_ ? "W" : "C") + "|" + std::to_string(viewer_zoom_pct_) + "|" +
+                            (viewer_high_contrast_ ? "H" : "N");
+    bool loaded = (cache_key == viewer_cache_key_ && !viewer_cached_img_.pixels.empty());
+    if (!loaded) {
+        std::string img_path;
+        ImageFitMode fit_mode = (viewer_fit_width_ && viewer_zoom_pct_ == 100)
+            ? ImageFitMode::FitWidth : ImageFitMode::Contain;
+        int base_w = (viewer_fit_width_ && viewer_zoom_pct_ == 100) ? (W - 16) : (W - 24);
+        int base_h = (viewer_fit_width_ && viewer_zoom_pct_ == 100) ? view_h : (H - bottom_h - 24);
+        int target_w = base_w * viewer_zoom_pct_ / 100;
+        int target_h = base_h * viewer_zoom_pct_ / 100;
+        GrayImage gi;
+        if (api_.fetch_image(book_.book_id, viewer_img_url_, img_path) &&
+            load_eink_image(img_path, target_w, target_h, gi, fit_mode,
+                            viewer_rotation_, true, viewer_high_contrast_)) {
+            viewer_cached_img_ = std::move(gi);
+            viewer_cache_key_ = cache_key;
+            loaded = true;
         } else {
-            int max_scroll = gi.height - view_h;
-            viewer_scroll_y_ = std::clamp(viewer_scroll_y_, 0, max_scroll);
-            int slice_h = std::min(view_h, gi.height - viewer_scroll_y_);
-            const uint8_t* slice_ptr = gi.pixels.data() + static_cast<size_t>(viewer_scroll_y_) * gi.width;
-            canvas.blit_gray(dx, 8, gi.width, slice_h, slice_ptr);
-            // Crisp vertical scrollbar indicator on right edge for tall images
+            viewer_cached_img_ = GrayImage{};
+            viewer_cache_key_.clear();
+        }
+    }
+
+    if (loaded) {
+        const GrayImage& gi = viewer_cached_img_;
+        viewer_img_total_w_ = gi.width;
+        viewer_img_total_h_ = gi.height;
+
+        int max_sx = std::max(0, gi.width - view_w);
+        int max_sy = std::max(0, gi.height - view_h);
+        if (viewer_center_pan_) {
+            viewer_scroll_x_ = max_sx / 2;
+            viewer_scroll_y_ = max_sy / 2;
+            viewer_center_pan_ = false;
+        }
+        viewer_scroll_x_ = std::clamp(viewer_scroll_x_, 0, max_sx);
+        viewer_scroll_y_ = std::clamp(viewer_scroll_y_, 0, max_sy);
+
+        int sx = (gi.width > view_w) ? viewer_scroll_x_ : 0;
+        int sy = (gi.height > view_h) ? viewer_scroll_y_ : 0;
+        int slice_w = std::min(view_w, gi.width - sx);
+        int slice_h = std::min(view_h, gi.height - sy);
+        int dx = (gi.width > view_w) ? 8 : ((W - slice_w) / 2);
+        int dy = (gi.height > view_h) ? 8 : ((H - bottom_h - slice_h) / 2);
+
+        for (int row = 0; row < slice_h; ++row) {
+            std::memcpy(canvas.data() + static_cast<size_t>(dy + row) * W + dx,
+                        gi.pixels.data() + static_cast<size_t>(sy + row) * gi.width + sx,
+                        static_cast<size_t>(slice_w));
+        }
+
+        // Vertical scrollbar on right edge when image taller than viewport
+        if (max_sy > 0) {
             int sb_h = std::max(36, view_h * view_h / gi.height);
-            int sb_y = 8 + (view_h - sb_h) * viewer_scroll_y_ / std::max(1, max_scroll);
+            int sb_y = 8 + (view_h - sb_h) * viewer_scroll_y_ / std::max(1, max_sy);
             canvas.fill_rect(W - 8, 8, 4, view_h, 210);
             canvas.fill_rect(W - 8, sb_y, 4, sb_h, 0);
         }
+        // Horizontal scrollbar on bottom edge of image area when image wider than viewport
+        if (max_sx > 0) {
+            int sb_w = std::max(48, view_w * view_w / gi.width);
+            int sb_x = 8 + (view_w - sb_w) * viewer_scroll_x_ / std::max(1, max_sx);
+            canvas.fill_rect(8, H - bottom_h - 8, view_w, 4, 210);
+            canvas.fill_rect(sb_x, H - bottom_h - 8, sb_w, 4, 0);
+        }
     } else {
+        viewer_img_total_w_ = 0;
         viewer_img_total_h_ = 0;
         std::string ph = "图片加载失败";
         int pw = font_.measure_width(ph, 34);
         font_.draw_text(canvas, (W - pw) / 2, (H - bottom_h) / 2, ph, 34, 0);
     }
 
-    // Prev / Next image navigation strip
+    // Upper navigation & rotate strip: [ ‹ 上一张 ]  [ ↺ ]   第 1 / 3 张   [ ↻ ]  [ 下一张 › ]
     int nav_y = H - bottom_h;
     canvas.fill_rect(0, nav_y, W, nav_h, 255);
     canvas.draw_hline(0, nav_y, W, 160);
     int total_imgs = std::max(1, static_cast<int>(viewer_img_urls_.size()));
     bool has_prev = (viewer_img_idx_ > 0);
     bool has_next = (viewer_img_idx_ + 1 < total_imgs);
-    font_.draw_text(canvas, 44, nav_y + 48, "‹ 上一张", 30, has_prev ? 0 : 180);
-    std::string cnt_str = "第 " + std::to_string(viewer_img_idx_ + 1) + " / " + std::to_string(total_imgs) + " 张";
-    int cnt_w = font_.measure_width(cnt_str, 28);
-    font_.draw_text(canvas, (W - cnt_w) / 2, nav_y + 48, cnt_str, 28, 40);
-    int nxt_w = font_.measure_width("下一张 ›", 30);
-    font_.draw_text(canvas, W - 44 - nxt_w, nav_y + 48, "下一张 ›", 30, has_next ? 0 : 180);
+    font_.draw_text(canvas, 36, nav_y + 48, "‹ 上一张", 28, has_prev ? 0 : 180);
 
-    // Crisp 5-column action bar: [ 左旋 ] | [ 右旋 ] | [ 适应宽度 ] | [ 增强对比 ] | [ 关闭 ]
+    // Left rotate icon button (around x = W * 30%)
+    int lrx = W * 30 / 100;
+    int rcy = nav_y + nav_h / 2;
+    canvas.stroke_rect(lrx - 32, rcy - 24, 64, 48, 2, 120);
+    draw_rotate_icon(canvas, lrx, rcy, 14, false);
+
+    // Center counter (+ zoom badge if zoomed)
+    std::string cnt_str = "第 " + std::to_string(viewer_img_idx_ + 1) + " / " + std::to_string(total_imgs) + " 张";
+    if (viewer_zoom_pct_ == 150) cnt_str += " · 1.5x";
+    else if (viewer_zoom_pct_ == 200) cnt_str += " · 2x";
+    int cnt_w = font_.measure_width(cnt_str, 26);
+    font_.draw_text(canvas, (W - cnt_w) / 2, nav_y + 47, cnt_str, 26, 40);
+
+    // Right rotate icon button (around x = W * 70%)
+    int rrx = W * 70 / 100;
+    canvas.stroke_rect(rrx - 32, rcy - 24, 64, 48, 2, 120);
+    draw_rotate_icon(canvas, rrx, rcy, 14, true);
+
+    int nxt_w = font_.measure_width("下一张 ›", 28);
+    font_.draw_text(canvas, W - 36 - nxt_w, nav_y + 48, "下一张 ›", 28, has_next ? 0 : 180);
+
+    // Crisp 5-column action bar: [ 适应宽度 ] | [ 1.5x ] | [ 2x ] | [ 增强对比 ] | [ 关闭 ]
     int bar_y = H - bar_h;
     int col_w = W / 5;
     canvas.fill_rect(0, bar_y, W, bar_h, 255);
@@ -1917,11 +2095,14 @@ void ReaderView::render_image_viewer(Canvas& canvas) {
         canvas.fill_rect(col_w * i - 1, bar_y + 20, 2, bar_h - 40, 140);
     }
 
-    const char* labels[5] = {"左旋", "右旋", "适应宽度", "增强对比", "关闭"};
+    const char* labels[5] = {"适应宽度", "1.5倍", "2倍", "增强对比", "关闭"};
     for (int i = 0; i < 5; ++i) {
         int cx = col_w * i;
         int cw = (i == 4) ? (W - cx) : col_w;
-        bool active = (i == 2 && viewer_fit_width_) || (i == 3 && viewer_high_contrast_);
+        bool active = (i == 0 && viewer_fit_width_ && viewer_zoom_pct_ == 100) ||
+                      (i == 1 && viewer_zoom_pct_ == 150) ||
+                      (i == 2 && viewer_zoom_pct_ == 200) ||
+                      (i == 3 && viewer_high_contrast_);
         if (active) {
             canvas.fill_rect(cx + 8, bar_y + 18, cw - 16, bar_h - 36, 0);
         }

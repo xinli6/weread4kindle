@@ -4,6 +4,7 @@
 #include "hal/input.hpp"
 #include "render/canvas.hpp"
 #include "render/font_engine.hpp"
+#include "render/image.hpp"
 #include "render/paginator.hpp"
 #include "ui/pinyin_engine.hpp"
 #include "weread/api.hpp"
@@ -130,8 +131,14 @@ private:
     int viewer_rotation_ = 0;
     bool viewer_high_contrast_ = false;
     bool viewer_fit_width_ = false;
+    int viewer_zoom_pct_ = 100;     // 100 (fit), 150 (1.5x), 200 (2x)
+    int viewer_scroll_x_ = 0;
     int viewer_scroll_y_ = 0;
+    bool viewer_center_pan_ = false;
+    int viewer_img_total_w_ = 0;
     int viewer_img_total_h_ = 0;
+    std::string viewer_cache_key_;
+    GrayImage viewer_cached_img_;
     int pending_font_download_idx_ = -1;
     std::vector<FontItem> fonts_;
     int font_page_ = 0;

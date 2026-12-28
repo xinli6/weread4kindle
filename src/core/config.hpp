@@ -3,7 +3,7 @@
 
 namespace wr {
 
-constexpr const char* kAppVersion = "v2.4.1";
+constexpr const char* kAppVersion = "v2.4.2";
 
 struct AppConfig {
     std::string data_dir = "./data";
@@ -20,6 +20,7 @@ struct AppConfig {
     std::string cookie_override;         // Optional manual browser cookie fallback
     std::string github_token;            // Optional read-only GitHub PAT for private repo OTA updates
     std::string update_mirror;           // Optional GitHub download mirror prefix (empty = direct)
+    std::string weread_api_key;          // Optional WeRead Agent Gateway API Key (wrk-...) for official reading stats
 
     std::string config_file() const { return data_dir + "/config.json"; }
     std::string cookies_file() const { return data_dir + "/cookies.json"; }

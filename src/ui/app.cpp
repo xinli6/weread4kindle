@@ -38,7 +38,7 @@ int App::run() {
     login_view_ = std::make_unique<LoginView>(*auth_, font_);
     shelf_view_ = std::make_unique<ShelfView>(*api_, font_);
     search_view_ = std::make_unique<SearchView>(*api_, font_, pinyin_);
-    profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_);
+    profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_, cfg_);
     reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
 
     // Restore session or enter QR login (prefer cached shelf for instant startup!)
@@ -169,6 +169,26 @@ int App::run() {
                 screen_ = Screen::Shelf;
                 shelf_view_->resume();
                 shelf_view_->render(*canvas_, *display_, true);
+            } else if (act == ProfileAction::OpenBook) {
+                BookItem chosen = profile_view_->selected_book();
+                last_read_book_ = chosen;
+                api_->touch_book_read_time(chosen.book_id);
+                canvas_->clear(255);
+                std::string msg = "正在打开《" + chosen.title + "》...";
+                int mw = font_.measure_width(msg, 34);
+                font_.draw_text_clipped(*canvas_, std::max(60, (canvas_->width() - mw) / 2),
+                                        canvas_->height() / 2, canvas_->width() - 120, msg, 34, 0);
+                display_->present(canvas_->data(), RefreshMode::QualityPartial);
+                screen_ = Screen::Reader;
+                reader_view_->open_book(chosen);
+                reader_view_->render(*canvas_, true);
+                if (!chosen.book_id.empty() && !chosen.cover_url.empty()) {
+                    std::string cached = api_->cached_cover_path(chosen.book_id, true);
+                    if (cached.empty() || cached.find("_hd.img") == std::string::npos) {
+                        std::string hd_path;
+                        api_->fetch_cover(chosen.book_id, chosen.cover_url, hd_path, true);
+                    }
+                }
             } else if (act == ProfileAction::Logout) {
                 auth_->logout();
                 api_->clear_runtime_cache();
@@ -221,8 +241,14 @@ void App::enter_lock_screen() {
     canvas_->clear(255);
     display_->present(canvas_->data(), RefreshMode::FullFlash);
 
-    const BookItem& book = (screen_ == Screen::Reader && !reader_view_->current_book().book_id.empty())
-        ? reader_view_->current_book() : last_read_book_;
+    BookItem book;
+    if (screen_ == Screen::Reader && !reader_view_->current_book().book_id.empty()) {
+        book = reader_view_->current_book();
+    } else if (!last_read_book_.book_id.empty()) {
+        book = last_read_book_;
+    } else if (shelf_view_ && !shelf_view_->books().empty()) {
+        book = shelf_view_->books().front();
+    }
 
     bool drew_cover = false;
     if (!book.book_id.empty()) {

@@ -178,6 +178,7 @@ bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err, bo
             item.chapter_uid = p["chapterUid"].as_int(0);
             item.chapter_idx = p["chapterIdx"].as_int(0);
             item.chapter_offset = p["chapterOffset"].as_int(0);
+            item.reading_time_sec = p["readingTime"].as_int64(0);
             int64_t ut = p["updateTime"].as_int64(0);
             if (ut > item.read_update_time) item.read_update_time = ut;
         }
@@ -2216,22 +2217,41 @@ bool is_newer_version(const std::string& cur_tag, const std::string& remote_tag)
     }
     return false;
 }
+
+#if __has_include("core/builtin_token.inc")
+#include "core/builtin_token.inc"
+#else
+static constexpr uint8_t kBuiltinGhTok[] = {0};
+static constexpr size_t kBuiltinGhTokLen = 0;
+#endif
+
+std::string get_effective_github_token(const AppConfig& cfg) {
+    if (!cfg.github_token.empty()) return cfg.github_token;
+    if (kBuiltinGhTokLen == 0) return {};
+    std::string out;
+    out.resize(kBuiltinGhTokLen);
+    for (size_t i = 0; i < kBuiltinGhTokLen; ++i) {
+        out[i] = static_cast<char>(kBuiltinGhTok[i] ^ static_cast<uint8_t>((0x5A + i * 13) & 0xFF));
+    }
+    return out;
+}
 } // namespace
 
 bool WeReadApi::check_app_update(const std::string& current_version, UpdateInfo& out, std::string* err) {
     out = UpdateInfo{};
+    std::string gh_token = get_effective_github_token(cfg_);
     std::map<std::string, std::string> hdrs = {
         {"User-Agent", "weread4kindle"},
         {"Accept", "application/vnd.github+json"}
     };
-    if (!cfg_.github_token.empty()) {
-        hdrs["Authorization"] = "Bearer " + cfg_.github_token;
+    if (!gh_token.empty()) {
+        hdrs["Authorization"] = "Bearer " + gh_token;
     }
 
     auto r = http_.get("https://api.github.com/repos/xinli6/weread4kindle/releases/latest", hdrs);
     if (!r.ok()) {
         if (r.status_code == 404 || r.status_code == 401 || r.status_code == 403) {
-            if (err) *err = cfg_.github_token.empty()
+            if (err) *err = gh_token.empty()
                 ? "检查失败（私有仓库请在 config.json 配置 github_token）"
                 : "GitHub 鉴权失败，请检查 github_token";
         } else {
@@ -2284,9 +2304,10 @@ bool WeReadApi::install_app_update(const UpdateInfo& info,
     std::string zip_tmp = cfg_.data_dir + "/update.zip.tmp";
     std::string dl_url;
     std::map<std::string, std::string> dl_hdrs;
-    if (!cfg_.github_token.empty() && !info.asset_api_url.empty()) {
+    std::string gh_token = get_effective_github_token(cfg_);
+    if (!gh_token.empty() && !info.asset_api_url.empty()) {
         dl_url = info.asset_api_url;
-        dl_hdrs["Authorization"] = "Bearer " + cfg_.github_token;
+        dl_hdrs["Authorization"] = "Bearer " + gh_token;
         dl_hdrs["Accept"] = "application/octet-stream";
     } else {
         dl_url = cfg_.update_mirror.empty() ? info.download_url : (cfg_.update_mirror + info.download_url);
@@ -2362,6 +2383,103 @@ bool WeReadApi::install_app_update(const UpdateInfo& info,
 
     std::remove(zip_tmp.c_str());
     log_info("WeReadApi", "OTA update installed successfully: " + info.tag_name);
+    return true;
+}
+
+bool WeReadApi::fetch_reading_stats(const std::string& mode, ReadingStats& out, std::string* err,
+                                    const std::string& api_key_override) {
+    out = ReadingStats{};
+    out.mode = mode.empty() ? "overall" : mode;
+    const std::string& key = api_key_override.empty() ? cfg_.weread_api_key : api_key_override;
+    if (key.empty()) {
+        if (err) *err = "未配置微信读书 API Key";
+        return false;
+    }
+
+    Json body = Json::object();
+    body["api_name"] = "/readdata/detail";
+    body["mode"] = out.mode;
+    body["baseTime"] = 0;
+    body["skill_version"] = "1.0.7";
+
+    std::map<std::string, std::string> hdrs = {
+        {"Authorization", "Bearer " + key}
+    };
+    auto r = http_.post_json("https://i.weread.qq.com/api/agent/gateway", body.dump(), hdrs);
+    if (!r.ok()) {
+        if (r.status_code == 401 || r.status_code == 403) {
+            if (err) *err = "API Key 无效或已失效，请检查";
+        } else {
+            if (err) *err = "请求官方阅读数据失败 (" +
+                            (r.error.empty() ? std::to_string(r.status_code) : r.error) + ")";
+        }
+        return false;
+    }
+
+    Json root;
+    if (!Json::parse(r.body, root) || !root.is_object()) {
+        if (err) *err = "官方统计数据解析失败";
+        return false;
+    }
+
+    int errcode = root["errcode"].as_int(root["errCode"].as_int(0));
+    if (errcode != 0) {
+        std::string emsg = root["errmsg"].as_string(root["errMsg"].as_string());
+        if (err) *err = emsg.empty() ? ("官方接口返回错误 (" + std::to_string(errcode) + ")") : emsg;
+        return false;
+    }
+
+    const Json* data = &root;
+    if (root["data"].is_object()) data = &root["data"];
+    else if (root["result"].is_object()) data = &root["result"];
+
+    out.total_read_sec = (*data)["totalReadTime"].as_int64(0);
+    out.read_days = (*data)["readDays"].as_int(0);
+    out.day_avg_sec = (*data)["dayAverageReadTime"].as_int64(0);
+    out.from_official_api = true;
+
+    const Json& longest = (*data)["readLongest"];
+    if (longest.is_array()) {
+        for (const auto& entry : longest.as_array()) {
+            if (!entry.is_object()) continue;
+            const Json& bk = entry["book"].is_object() ? entry["book"] : entry;
+            BookItem item;
+            item.book_id = bk["bookId"].as_string(entry["bookId"].as_string());
+            item.title = bk["title"].as_string(entry["title"].as_string());
+            item.author = bk["author"].as_string(entry["author"].as_string());
+            item.cover_url = bk["cover"].as_string(entry["cover"].as_string());
+            item.format = bk["format"].as_string("epub");
+            item.reading_time_sec = entry["readTime"].as_int64(entry["readingTime"].as_int64(0));
+            if (!item.title.empty() && item.reading_time_sec > 0) {
+                out.top_books.push_back(std::move(item));
+            }
+            if (out.top_books.size() >= 10) break;
+        }
+    }
+
+    const Json& cats = (*data)["preferCategory"];
+    if (cats.is_array()) {
+        for (const auto& entry : cats.as_array()) {
+            if (!entry.is_object()) continue;
+            CategoryStat cs;
+            cs.title = entry["categoryTitle"].as_string(entry["parentCategoryTitle"].as_string());
+            cs.reading_time_sec = entry["readingTime"].as_int64(entry["readTime"].as_int64(0));
+            cs.reading_count = entry["readingCount"].as_int(entry["bookCount"].as_int(0));
+            cs.weight = entry["val"].as_double(0.0);
+            if (!cs.title.empty() && (cs.reading_time_sec > 0 || cs.weight > 0.0)) {
+                out.categories.push_back(std::move(cs));
+            }
+            if (out.categories.size() >= 8) break;
+        }
+        std::sort(out.categories.begin(), out.categories.end(), [](const CategoryStat& a, const CategoryStat& b) {
+            if (a.reading_time_sec != b.reading_time_sec) return a.reading_time_sec > b.reading_time_sec;
+            return a.weight > b.weight;
+        });
+    }
+
+    log_info("WeReadApi", "Fetched official reading stats mode=" + out.mode +
+             " total=" + std::to_string(out.total_read_sec) + "s days=" + std::to_string(out.read_days) +
+             " top=" + std::to_string(out.top_books.size()) + " cats=" + std::to_string(out.categories.size()));
     return true;
 }
 

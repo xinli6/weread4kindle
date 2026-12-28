@@ -47,6 +47,7 @@ bool AppConfig::load() {
     if (j["cookie_override"].is_string()) cookie_override = j["cookie_override"].as_string();
     if (j["github_token"].is_string()) github_token = j["github_token"].as_string();
     if (j["update_mirror"].is_string()) update_mirror = j["update_mirror"].as_string();
+    if (j["weread_api_key"].is_string()) weread_api_key = j["weread_api_key"].as_string();
     return true;
 }
 
@@ -67,6 +68,7 @@ bool AppConfig::save() const {
     j["cookie_override"] = cookie_override;
     if (!github_token.empty()) j["github_token"] = github_token;
     if (!update_mirror.empty()) j["update_mirror"] = update_mirror;
+    if (!weread_api_key.empty()) j["weread_api_key"] = weread_api_key;
 
     std::ofstream ofs(config_file());
     if (!ofs.is_open()) return false;
