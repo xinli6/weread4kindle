@@ -594,6 +594,43 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
+    // ---- 0c. Book Detail / Synopsis Overlay (opened by tapping top-bar book title) ----
+    if (panel_ == PanelMode::BookDetail) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int intro_top = 580;
+        const int intro_per_page = std::max(4, (H - intro_top - 84) / 48);
+        const int max_pages = std::max(1, static_cast<int>((detail_intro_lines_.size() + intro_per_page - 1) / intro_per_page));
+
+        if (ev.type == EventType::MenuToggle) {
+            panel_ = PanelMode::None;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft || ev.type == EventType::SwipeUp) {
+            if (detail_intro_page_ + 1 < max_pages) { ++detail_intro_page_; dirty_ = true; }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight || ev.type == EventType::SwipeDown) {
+            if (detail_intro_page_ > 0) { --detail_intro_page_; dirty_ = true; }
+            else { panel_ = PanelMode::None; dirty_ = true; }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap) {
+            if (ev.y < 114) {
+                if (ev.x < 280) { panel_ = PanelMode::None; dirty_ = true; }
+                else if (ev.x > W - 260) { panel_ = PanelMode::Toc; jump_toc_to_current(); dirty_ = true; }
+                return ReaderAction::None;
+            }
+            if (max_pages > 1 && ev.y > H - 96) {
+                if (ev.x < W / 2 && detail_intro_page_ > 0) { --detail_intro_page_; dirty_ = true; }
+                else if (ev.x >= W / 2 && detail_intro_page_ + 1 < max_pages) { ++detail_intro_page_; dirty_ = true; }
+                return ReaderAction::None;
+            }
+        }
+        return ReaderAction::None;
+    }
+
     // ---- 1. TOC & My Book Notes Overlay (official E-Ink tabs: 目录 | 笔记) ----
     if (panel_ == PanelMode::Toc) {
         const int W = display_.width();
@@ -854,7 +891,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 int x_sync  = W - 28 - 96;
                 int x_dl    = x_sync - 12 - 136;
                 int x_clear = x_dl - 12 - 112;
-                if (ev.x >= x_clear - 6 && ev.x < x_dl - 6) {
+                if (ev.x >= 180 && ev.x < x_clear - 6) {
+                    // Tapping book title in top bar opens Book Detail / Synopsis!
+                    open_book_detail();
+                    return ReaderAction::None;
+                } else if (ev.x >= x_clear - 6 && ev.x < x_dl - 6) {
                     // [清缓存]: clear ONLY current book's cache and reload current chapter
                     stop_background_download();
                     panel_ = PanelMode::None;
@@ -1445,6 +1486,12 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     if (panel_ == PanelMode::WriteThought) {
         render_write_thought(canvas);
         if (cfg_.dark_mode) invert_canvas(canvas);
+        display_.present(canvas.data(), RefreshMode::QualityPartial);
+        return;
+    }
+
+    if (panel_ == PanelMode::BookDetail) {
+        render_book_detail(canvas);
         display_.present(canvas.data(), RefreshMode::QualityPartial);
         return;
     }
@@ -2188,6 +2235,172 @@ void ReaderView::render_image_viewer(Canvas& canvas) {
         }
         int tw = font_.measure_width(labels[i], 30);
         font_.draw_text(canvas, cx + (cw - tw) / 2, bar_y + 68, labels[i], 30, active ? 255 : 0);
+    }
+}
+
+void ReaderView::open_book_detail() {
+    panel_ = PanelMode::BookDetail;
+    detail_intro_page_ = 0;
+    if (book_detail_.book.book_id != book_.book_id) {
+        book_detail_ = BookDetailInfo{};
+        book_detail_.book = book_;
+        if (!api_.fetch_book_info(book_.book_id, book_detail_)) {
+            book_detail_.book = book_;
+        } else {
+            if (book_detail_.book.title.empty()) book_detail_.book.title = book_.title;
+            if (book_detail_.book.author.empty()) book_detail_.book.author = book_.author;
+            if (book_detail_.book.cover_url.empty()) book_detail_.book.cover_url = book_.cover_url;
+        }
+    }
+    detail_intro_lines_.clear();
+    std::string intro = book_detail_.intro.empty() ? "暂无本书简介。" : book_detail_.intro;
+    int max_w = std::max(300, display_.width() - 112);
+    size_t pos = 0;
+    while (pos < intro.size()) {
+        size_t line_start = pos;
+        int cur_w = 0;
+        while (pos < intro.size()) {
+            if (intro[pos] == '\n') { ++pos; break; }
+            size_t prev = pos;
+            uint32_t cp = utf8_next(intro, pos);
+            if (cp == 0) break;
+            if (cp == '\r') continue;
+            int adv = font_.get_glyph(cp, 32).advance_x;
+            if (cur_w + adv > max_w && prev > line_start) { pos = prev; break; }
+            cur_w += adv;
+        }
+        std::string line = intro.substr(line_start, pos - line_start);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (!line.empty()) detail_intro_lines_.push_back(std::move(line));
+    }
+    dirty_ = true;
+}
+
+void ReaderView::render_book_detail(Canvas& canvas) {
+    const int W = canvas.width();
+    const int H = canvas.height();
+    canvas.clear(255);
+
+    font_.draw_text(canvas, 40, 74, "‹ 返回阅读", 36, 0);
+    std::string hdr = "书籍详情";
+    int hw = font_.measure_width(hdr, 36, true);
+    font_.draw_text(canvas, (W - hw) / 2, 74, hdr, 36, 0, true);
+    int tocw = font_.measure_width("查看目录 ›", 30);
+    font_.draw_text(canvas, W - 44 - tocw, 74, "查看目录 ›", 30, 0);
+    canvas.fill_rect(0, 114, W, 3, 0);
+
+    const int cov_x = 56, cov_y = 148, cov_w = 224, cov_h = 314;
+    GrayImage cov_img;
+    bool has_cov = false;
+    if (!book_detail_.book.cover_url.empty()) {
+        std::string cov_path = api_.cached_cover_path(book_detail_.book.book_id, true);
+        if (cov_path.empty()) {
+            api_.fetch_cover(book_detail_.book.book_id, book_detail_.book.cover_url, cov_path, true);
+        }
+        if (!cov_path.empty() && load_eink_image(cov_path, cov_w, cov_h, cov_img, ImageFitMode::Cover)) {
+            has_cov = true;
+        }
+    }
+    if (has_cov && !cfg_.dark_mode) {
+        canvas.blit_gray(cov_x, cov_y, cov_img.width, cov_img.height, cov_img.pixels.data());
+    } else if (!has_cov) {
+        canvas.fill_rect(cov_x, cov_y, cov_w, cov_h, 236);
+        font_.draw_text_clipped(canvas, cov_x + 18, cov_y + 166, cov_w - 36, book_detail_.book.title, 28, 50);
+    }
+    canvas.stroke_rect(cov_x, cov_y, cov_w, cov_h, 2, 40);
+
+    int tx = cov_x + cov_w + 36;
+    int tw_max = W - tx - 48;
+    int ty = cov_y + 44;
+    font_.draw_text_clipped(canvas, tx, ty, tw_max, book_detail_.book.title, 38, 0, true);
+    ty += 56;
+    if (!book_detail_.book.author.empty()) {
+        font_.draw_text_clipped(canvas, tx, ty, tw_max, "作者：" + book_detail_.book.author, 28, 35);
+        ty += 44;
+    }
+    if (!book_detail_.category.empty()) {
+        font_.draw_text_clipped(canvas, tx, ty, tw_max, "分类：" + book_detail_.category, 26, 60);
+        ty += 40;
+    }
+    if (!book_detail_.publisher.empty()) {
+        std::string pub = "出版：" + book_detail_.publisher;
+        if (!book_detail_.publish_time.empty()) pub += " · " + book_detail_.publish_time;
+        font_.draw_text_clipped(canvas, tx, ty, tw_max, pub, 26, 60);
+        ty += 40;
+    }
+    std::string meta2;
+    if (book_detail_.word_count > 0) {
+        char wbuf[32];
+        if (book_detail_.word_count >= 10000) {
+            std::snprintf(wbuf, sizeof(wbuf), "%.1f 万字", book_detail_.word_count / 10000.0);
+        } else {
+            std::snprintf(wbuf, sizeof(wbuf), "%d 字", book_detail_.word_count);
+        }
+        meta2 = wbuf;
+    }
+    if (book_detail_.rating_pct > 0) {
+        if (!meta2.empty()) meta2 += " · ";
+        meta2 += "推荐值 " + std::to_string(book_detail_.rating_pct) + "%";
+        if (book_detail_.rating_count > 0) {
+            char rbuf[32];
+            if (book_detail_.rating_count >= 10000) {
+                std::snprintf(rbuf, sizeof(rbuf), " (%.1f万人点评)", book_detail_.rating_count / 10000.0);
+            } else {
+                std::snprintf(rbuf, sizeof(rbuf), " (%d人点评)", book_detail_.rating_count);
+            }
+            meta2 += rbuf;
+        }
+    }
+    if (!meta2.empty()) {
+        font_.draw_text_clipped(canvas, tx, ty, tw_max, meta2, 25, 30);
+        ty += 38;
+    }
+    int64_t total_book_sec = book_.reading_time_sec + sync_.total_session_seconds();
+    if (total_book_sec >= 60) {
+        int64_t mins = total_book_sec / 60;
+        std::string rtxt = "本书已读：";
+        if (mins >= 60) {
+            rtxt += std::to_string(mins / 60) + "小时" + std::to_string(mins % 60) + "分";
+        } else {
+            rtxt += std::to_string(mins) + "分钟";
+        }
+        font_.draw_text_clipped(canvas, tx, ty, tw_max, rtxt, 25, 60);
+    }
+
+    canvas.draw_hline(56, 494, W - 112, 180);
+    font_.draw_text(canvas, 56, 540, "内容简介", 34, 0, true);
+
+    const int intro_top = 588;
+    const int intro_per_page = std::max(4, (H - intro_top - 84) / 48);
+    const int max_pages = std::max(1, static_cast<int>((detail_intro_lines_.size() + intro_per_page - 1) / intro_per_page));
+    detail_intro_page_ = std::clamp(detail_intro_page_, 0, max_pages - 1);
+
+    size_t start = static_cast<size_t>(detail_intro_page_ * intro_per_page);
+    size_t end = std::min(detail_intro_lines_.size(), start + static_cast<size_t>(intro_per_page));
+    int iy = intro_top;
+    for (size_t i = start; i < end; ++i) {
+        font_.draw_text(canvas, 56, iy, detail_intro_lines_[i], 32, 30);
+        iy += 48;
+    }
+
+    if (max_pages > 1) {
+        canvas.draw_hline(56, H - 86, W - 112, 200);
+        std::string pinfo = std::to_string(detail_intro_page_ + 1) + " / " + std::to_string(max_pages);
+        int pw = font_.measure_width(pinfo, 26);
+        font_.draw_text(canvas, (W - pw) / 2, H - 34, pinfo, 26, 60);
+        if (detail_intro_page_ > 0) font_.draw_text(canvas, 56, H - 34, "‹ 上一页", 28, 0);
+        if (detail_intro_page_ + 1 < max_pages) {
+            int nw = font_.measure_width("下一页 ›", 28);
+            font_.draw_text(canvas, W - 56 - nw, H - 34, "下一页 ›", 28, 0);
+        }
+    }
+
+    if (cfg_.dark_mode) {
+        invert_canvas(canvas);
+        if (has_cov) {
+            canvas.blit_gray(cov_x, cov_y, cov_img.width, cov_img.height, cov_img.pixels.data());
+            canvas.stroke_rect(cov_x, cov_y, cov_w, cov_h, 2, 120);
+        }
     }
 }
 

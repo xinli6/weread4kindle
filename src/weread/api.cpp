@@ -1101,6 +1101,74 @@ bool WeReadApi::fetch_book_progress(const std::string& book_id, BookProgress& ou
     return true;
 }
 
+bool WeReadApi::fetch_book_info(const std::string& book_id, BookDetailInfo& out, std::string* err) {
+    out = BookDetailInfo{};
+    out.book.book_id = book_id;
+    if (book_id.empty()) return false;
+
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(dir.c_str(), 0755);
+    std::string cache_file = dir + "/info.json";
+
+    auto parse_info = [&](const std::string& raw) -> bool {
+        Json j;
+        if (!Json::parse(raw, j) || !j.is_object()) return false;
+        if (j["errCode"].as_int(0) == -2012 || j["errcode"].as_int(0) == -2012) return false;
+        if (j["bookId"].as_string().empty() && j["title"].as_string().empty()) return false;
+
+        out.book.book_id = j["bookId"].as_string(book_id);
+        out.book.title = j["title"].as_string();
+        out.book.author = j["author"].as_string();
+        out.book.cover_url = j["cover"].as_string();
+        out.book.format = j["format"].as_string("epub");
+        out.intro = j["intro"].as_string();
+        out.category = j["category"].as_string();
+        if (out.category.empty() && j["categories"].is_array() && !j["categories"].as_array().empty()) {
+            out.category = j["categories"].as_array()[0]["title"].as_string();
+        }
+        out.publisher = j["publisher"].as_string();
+        out.publish_time = j["publishTime"].as_string();
+        if (out.publish_time.size() >= 7) out.publish_time = out.publish_time.substr(0, 7);
+        out.word_count = j["totalWords"].as_int(0);
+        int nr = j["newRating"].as_int(0);
+        if (nr > 100) out.rating_pct = nr / 10;
+        else if (nr > 0) out.rating_pct = nr;
+        out.rating_count = j["newRatingCount"].as_int(0);
+        return true;
+    };
+
+    // Cache-first: instant offline synopsis once fetched!
+    {
+        std::ifstream ifs(cache_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            if (parse_info(ss.str())) {
+                return true;
+            }
+        }
+    }
+
+    std::string url = "https://weread.qq.com/web/book/info?bookId=" + book_id;
+    auto r = http_.get(url);
+    if (r.ok() && (r.body.find("-2012") != std::string::npos)) {
+        if (try_renew_session()) {
+            r = http_.get(url);
+        }
+    }
+    if (!r.ok()) {
+        if (err) *err = r.error.empty() ? ("HTTP " + std::to_string(r.status_code)) : r.error;
+        return false;
+    }
+    if (!parse_info(r.body)) {
+        if (err) *err = "书籍详情解析失败";
+        return false;
+    }
+    std::ofstream ofs(cache_file);
+    if (ofs.is_open()) ofs << r.body;
+    return true;
+}
+
 namespace {
 
 uint16_t rd_le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }

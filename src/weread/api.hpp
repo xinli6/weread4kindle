@@ -64,6 +64,17 @@ struct SearchBookResult {
     bool on_shelf = false;
 };
 
+struct BookDetailInfo {
+    BookItem book;
+    std::string intro;
+    std::string category;
+    std::string publisher;
+    std::string publish_time;
+    int word_count = 0;
+    int rating_pct = 0;      // 0..100 (from newRating / 10)
+    int rating_count = 0;
+};
+
 struct BookSearchHit {
     int chapter_uid = 0;
     std::string chapter_title;
@@ -132,6 +143,7 @@ public:
                                std::string& out_html, std::string* err = nullptr,
                                bool force_refresh = false, const std::string& review_id = "");
     bool fetch_book_progress(const std::string& book_id, BookProgress& out, std::string* err = nullptr);
+    bool fetch_book_info(const std::string& book_id, BookDetailInfo& out, std::string* err = nullptr);
 
     // Download & cache an illustration image locally; returns local file path on success.
     bool fetch_image(const std::string& book_id, const std::string& image_url, std::string& out_local_path);

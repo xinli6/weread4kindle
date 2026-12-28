@@ -48,6 +48,7 @@ private:
         BookSearch,    // In-book full-text instant search
         WriteThought,  // Compose & publish personal thought on selected passage
         NoteDetail,    // Popover card viewing a tapped highlight / thought in-text
+        BookDetail,    // Book synopsis & metadata card (opened by tapping top-bar title)
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
 
@@ -68,7 +69,9 @@ private:
     void render_toc_overlay(Canvas& canvas);
     void render_book_search(Canvas& canvas);
     void render_write_thought(Canvas& canvas);
+    void render_book_detail(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
+    void open_book_detail();
 
     // Write Thought composer helpers
     void open_write_thought(const std::string& quote, int ch_start, int ch_end);
@@ -190,6 +193,11 @@ private:
     int sel_anchor_ = -1;
     int sel_end_ = -1;
     int sel_prev_end_ = -1;
+
+    // Book detail / synopsis state
+    BookDetailInfo book_detail_;
+    std::vector<std::string> detail_intro_lines_;
+    int detail_intro_page_ = 0;
 
     // Write Thought composer state
     std::string th_quote_;

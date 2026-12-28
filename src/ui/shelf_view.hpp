@@ -36,6 +36,8 @@ public:
 private:
     void reload(bool prefer_cache = false);
     int total_pages() const;
+    void open_book_detail(const BookItem& book);
+    void render_book_detail(Canvas& canvas, Display& display, bool full_refresh);
 
     WeReadApi& api_;
     FontEngine& font_;
@@ -49,6 +51,16 @@ private:
     int items_per_page() const { return cols_ * rows_; }
     std::string status_msg_;
     bool dirty_ = true;
+
+    // Long-press Book Detail / Synopsis overlay
+    bool detail_open_ = false;
+    bool detail_show_toc_ = false;
+    BookItem detail_shelf_book_;
+    BookDetailInfo detail_info_;
+    std::vector<std::string> detail_intro_lines_;
+    std::vector<ChapterInfo> detail_chapters_;
+    int detail_intro_page_ = 0;
+    int detail_toc_page_ = 0;
 };
 
 } // namespace wr
