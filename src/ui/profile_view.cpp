@@ -415,29 +415,13 @@ ProfileAction ProfileView::handle_event(const InputEvent& ev) {
                 return ProfileAction::Quit;
             }
             if (update_checked_ && update_info_.has_update) {
-                std::string err;
-                update_status_ = "正在下载更新 " + update_info_.tag_name + "...";
-                if (api_.install_app_update(update_info_, nullptr, &err)) {
-                    update_installed_ = true;
-                    update_status_ = "已更新至 " + update_info_.tag_name + "！点击下方按钮退出重进生效";
-                } else {
-                    update_status_ = err.empty() ? "下载安装失败，请重试" : err;
-                }
+                pending_ota_action_ = 2;
+                update_progress_pct_ = 0;
+                update_status_ = "正在连接服务器下载 " + update_info_.tag_name + "...";
             } else {
-                std::string err;
-                if (api_.check_app_update(kAppVersion, update_info_, &err)) {
-                    update_checked_ = true;
-                    if (update_info_.has_update) {
-                        char sbuf[32];
-                        std::snprintf(sbuf, sizeof(sbuf), "%.1f MB",
-                                      static_cast<double>(update_info_.size_bytes) / (1024.0 * 1024.0));
-                        update_status_ = "发现新版本 " + update_info_.tag_name + " (" + std::string(sbuf) + ")";
-                    } else {
-                        update_status_ = "已是最新版本 (" + std::string(kAppVersion) + ")";
-                    }
-                } else {
-                    update_status_ = err.empty() ? "检查更新失败" : err;
-                }
+                pending_ota_action_ = 1;
+                update_progress_pct_ = -1;
+                update_status_ = "正在连接 GitHub 检查最新版本...";
             }
             dirty_ = true;
             return ProfileAction::None;
@@ -997,19 +981,42 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     canvas.draw_hline(56, 1002, W - 112, 200);
 
     // ---- OTA Online Update & Account Action Section (anchored cleanly from bottom H) ----
-    if (!confirm_logout_) {
+    auto draw_ota_status_strip = [&](bool partial_flush) {
+        int strip_y = H - 418;
+        int strip_h = 68;
+        canvas.fill_rect(48, strip_y, W - 96, strip_h, 255);
         if (!update_status_.empty()) {
+            int text_y = (update_progress_pct_ >= 0) ? (H - 384) : (H - 368);
             int usw = font_.measure_width(update_status_, 25);
-            font_.draw_text_clipped(canvas, std::max(48, (W - usw) / 2), H - 368, W - 96, update_status_, 25, 40);
+            font_.draw_text_clipped(canvas, std::max(48, (W - usw) / 2), text_y, W - 96, update_status_, 25, 20);
         }
+        if (update_progress_pct_ >= 0) {
+            int px = 140, py = H - 366, pw = W - 280, ph = 12;
+            canvas.fill_rect(px, py, pw, ph, 224);
+            canvas.stroke_rect(px, py, pw, ph, 1, 80);
+            int fw = pw * std::clamp(update_progress_pct_, 0, 100) / 100;
+            if (fw > 0) canvas.fill_rect(px, py, fw, ph, 0);
+        }
+        if (partial_flush) {
+            Rect r{48, strip_y, W - 96, strip_h};
+            display.present(canvas.data(), RefreshMode::QualityPartial, &r);
+        }
+    };
+
+    if (!confirm_logout_) {
+        draw_ota_status_strip(false);
 
         int ubx = 140, uby = H - 344, ubw = W - 280, ubh = 86;
         bool highlight_upd = (update_checked_ && update_info_.has_update) || update_installed_;
         std::string ulbl = update_installed_
             ? "更新完成 · 点击退出应用"
-            : ((update_checked_ && update_info_.has_update)
-                   ? ("立即无线更新到 " + update_info_.tag_name)
-                   : "检查在线更新");
+            : ((pending_ota_action_ == 1)
+                   ? "正在检查更新..."
+                   : ((pending_ota_action_ == 2)
+                          ? ("正在下载 " + update_info_.tag_name + "...")
+                          : ((update_checked_ && update_info_.has_update)
+                                 ? ("立即无线更新到 " + update_info_.tag_name)
+                                 : "检查在线更新")));
         if (highlight_upd) {
             canvas.fill_rect(ubx, uby, ubw, ubh, 0);
             int ulw = font_.measure_width(ulbl, 32, true);
@@ -1048,6 +1055,71 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
     font_.draw_text(canvas, (W - vw) / 2, H - 42, ver, 22, 100);
 
     display.present(canvas.data(), full_refresh ? RefreshMode::FullFlash : RefreshMode::QualityPartial);
+
+    // Execute deferred OTA network work AFTER initial feedback is already visible on E-Ink!
+    if (pending_ota_action_ == 1) {
+        pending_ota_action_ = 0;
+        std::string err;
+        if (api_.check_app_update(kAppVersion, update_info_, &err)) {
+            update_checked_ = true;
+            if (update_info_.has_update) {
+                char sbuf[32];
+                std::snprintf(sbuf, sizeof(sbuf), "%.1f MB",
+                              static_cast<double>(update_info_.size_bytes) / (1024.0 * 1024.0));
+                update_status_ = "发现新版本 " + update_info_.tag_name + " (" + std::string(sbuf) + ")";
+            } else {
+                update_status_ = "已是最新版本 (" + std::string(kAppVersion) + ")";
+            }
+        } else {
+            update_status_ = err.empty() ? "检查更新失败" : err;
+        }
+        dirty_ = true;
+        render(canvas, display, false);
+    } else if (pending_ota_action_ == 2) {
+        pending_ota_action_ = 0;
+        std::string err;
+        int last_shown_pct = -1;
+        bool shown_extract = false;
+        int64_t expected_total = update_info_.size_bytes;
+        auto prog_cb = [&](int64_t dl_now, int64_t dl_total) -> bool {
+            int64_t tot = (dl_total > 0) ? dl_total : expected_total;
+            int pct = (tot > 0) ? static_cast<int>(std::clamp<int64_t>(dl_now * 100 / tot, 0, 100)) : 0;
+            if (pct >= 100 && !shown_extract) {
+                shown_extract = true;
+                update_progress_pct_ = 100;
+                update_status_ = "下载完成，正在解压校验并安装...";
+                draw_ota_status_strip(true);
+            } else if (last_shown_pct < 0 || pct - last_shown_pct >= 12) {
+                last_shown_pct = pct;
+                update_progress_pct_ = pct;
+                char pbuf[96];
+                if (tot > 0) {
+                    std::snprintf(pbuf, sizeof(pbuf), "正在下载 %s · %.1f / %.1f MB (%d%%)",
+                                  update_info_.tag_name.c_str(),
+                                  static_cast<double>(dl_now) / 1048576.0,
+                                  static_cast<double>(tot) / 1048576.0, pct);
+                } else {
+                    std::snprintf(pbuf, sizeof(pbuf), "正在下载 %s · %.1f MB...",
+                                  update_info_.tag_name.c_str(),
+                                  static_cast<double>(dl_now) / 1048576.0);
+                }
+                update_status_ = pbuf;
+                draw_ota_status_strip(true);
+            }
+            return true;
+        };
+
+        if (api_.install_app_update(update_info_, prog_cb, &err)) {
+            update_installed_ = true;
+            update_progress_pct_ = -1;
+            update_status_ = "已更新至 " + update_info_.tag_name + "！点击下方按钮退出重进生效";
+        } else {
+            update_progress_pct_ = -1;
+            update_status_ = err.empty() ? "下载安装失败，请重试" : err;
+        }
+        dirty_ = true;
+        render(canvas, display, false);
+    }
 }
 
 } // namespace wr

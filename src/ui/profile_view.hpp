@@ -79,6 +79,8 @@ private:
     UpdateInfo update_info_;
     bool update_checked_ = false;
     bool update_installed_ = false;
+    int pending_ota_action_ = 0;   // 0=none, 1=check, 2=download+install
+    int update_progress_pct_ = -1; // -1=hidden, 0..100=show live progress bar
     std::string update_status_;
 };
 

@@ -3,7 +3,7 @@
 
 namespace wr {
 
-constexpr const char* kAppVersion = "v2.4.5";
+constexpr const char* kAppVersion = "v2.4.6";
 
 struct AppConfig {
     std::string data_dir = "./data";
