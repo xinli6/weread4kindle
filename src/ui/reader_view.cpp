@@ -196,7 +196,8 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
     }
 
     dirty_ = true;
-    prefetch_next_chapter();
+    // Do NOT call synchronous prefetch_next_chapter() here — if offline or on slow Wi-Fi,
+    // fetching Chapter N+2 synchronously before rendering Chapter N+1 stalls page turns for 10+ seconds!
     return true;
 }
 
@@ -861,16 +862,22 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 } else if (ev.x > W - 240 && cur_chapter_pos_ + 1 < static_cast<int>(chapters_.size())) {
                     load_chapter(cur_chapter_pos_ + 1, false);
                     update_sync_position();
-                    sync_.sync_now(now);
                 }
                 return ReaderAction::None;
             }
-            int col = std::clamp(ev.x * 5 / W, 0, 4);
+            int col = std::clamp(ev.x * 6 / W, 0, 5);
             if (col == 0) { panel_ = PanelMode::Toc; jump_toc_to_current(); dirty_ = true; }
             else if (col == 1) { open_book_search(); }
             else if (col == 2) { panel_ = PanelMode::Brightness; dirty_ = true; }
             else if (col == 3) { panel_ = PanelMode::Typography; dirty_ = true; }
-            else if (col == 4) { panel_ = PanelMode::None; turns_since_full_ = cfg_.full_refresh_every; dirty_ = true; }
+            else if (col == 4) {
+                cfg_.dark_mode = !cfg_.dark_mode;
+                cfg_.save();
+                panel_ = PanelMode::None;
+                turns_since_full_ = cfg_.full_refresh_every;
+                dirty_ = true;
+            }
+            else if (col == 5) { panel_ = PanelMode::None; turns_since_full_ = cfg_.full_refresh_every; dirty_ = true; }
         }
         return ReaderAction::None;
     }
@@ -1266,7 +1273,6 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             load_chapter(cur_chapter_pos_ + 1, false);
             ++turns_since_full_;
             update_sync_position();
-            sync_.sync_now(now);
         }
     } else if (go_prev) {
         if (cur_page_ > 0) {
@@ -1282,6 +1288,27 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     }
     return ReaderAction::None;
 }
+
+namespace {
+void invert_canvas_rect(Canvas& canvas, int rx, int ry, int rw, int rh) {
+    const int W = canvas.width();
+    const int H = canvas.height();
+    int x0 = std::clamp(rx, 0, W);
+    int y0 = std::clamp(ry, 0, H);
+    int x1 = std::clamp(rx + rw, 0, W);
+    int y1 = std::clamp(ry + rh, 0, H);
+    uint8_t* data = canvas.data();
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* row = data + static_cast<size_t>(y) * W;
+        for (int x = x0; x < x1; ++x) {
+            row[x] = static_cast<uint8_t>(255 - row[x]);
+        }
+    }
+}
+void invert_canvas(Canvas& canvas) {
+    invert_canvas_rect(canvas, 0, 0, canvas.width(), canvas.height());
+}
+} // namespace
 
 void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     if (pending_font_download_idx_ >= 0) {
@@ -1321,6 +1348,9 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         int rw = font_.measure_width(right_info, 22);
         font_.draw_text(canvas, W - cfg_.margin_x - rw, H - 28, right_info, 22, 110);
 
+        if (cfg_.dark_mode) {
+            invert_canvas_rect(canvas, footer_rect.x, footer_rect.y, footer_rect.w, footer_rect.h);
+        }
         display_.present(canvas.data(), RefreshMode::QualityPartial, &footer_rect);
         return;
     }
@@ -1349,6 +1379,9 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                 }
                 font_.draw_text(canvas, line.x_offset, line.y_baseline, line.text, line.font_size, 0, line.is_heading);
             }
+            if (cfg_.dark_mode) {
+                invert_canvas_rect(canvas, dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h);
+            }
             display_.present(canvas.data(), RefreshMode::FastPartial, &dirty_r);
         }
         return;
@@ -1370,18 +1403,21 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
 
     if (panel_ == PanelMode::Toc) {
         render_toc_overlay(canvas);
+        if (cfg_.dark_mode) invert_canvas(canvas);
         display_.present(canvas.data(), RefreshMode::QualityPartial);
         return;
     }
 
     if (panel_ == PanelMode::BookSearch) {
         render_book_search(canvas);
+        if (cfg_.dark_mode) invert_canvas(canvas);
         display_.present(canvas.data(), RefreshMode::QualityPartial);
         return;
     }
 
     if (panel_ == PanelMode::WriteThought) {
         render_write_thought(canvas);
+        if (cfg_.dark_mode) invert_canvas(canvas);
         display_.present(canvas.data(), RefreshMode::QualityPartial);
         return;
     }
@@ -1393,6 +1429,8 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     font_.draw_text_clipped(canvas, W - cfg_.margin_x - 240, 50, 240, book_.title, 24, 65);
 
     bool has_images = false;
+    struct DrawnImg { int x; int y; GrayImage gi; };
+    std::vector<DrawnImg> dark_preserve_imgs;
     if (!error_msg_.empty()) {
         font_.draw_text_clipped(canvas, cfg_.margin_x, 220, W - cfg_.margin_x * 2, error_msg_, 30, 30);
     } else if (!pages_.empty()) {
@@ -1404,7 +1442,11 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                 load_eink_image(img_path, img.max_w, img.max_h, gi)) {
                 int draw_x = img.x + (img.max_w - gi.width) / 2;
                 int draw_y = img.y + (img.max_h - gi.height) / 2;
-                canvas.blit_gray(draw_x, draw_y, gi.width, gi.height, gi.pixels.data());
+                if (cfg_.dark_mode) {
+                    dark_preserve_imgs.push_back({draw_x, draw_y, std::move(gi)});
+                } else {
+                    canvas.blit_gray(draw_x, draw_y, gi.width, gi.height, gi.pixels.data());
+                }
                 has_images = true;
             } else {
                 canvas.stroke_rect(img.x + 80, img.y + 10, img.max_w - 160, std::min(img.max_h - 20, 120), 1, 160);
@@ -1476,6 +1518,17 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                    (turns_since_full_ >= cfg_.full_refresh_every);
     if (do_full) turns_since_full_ = 0;
 
+    if (cfg_.dark_mode) {
+        invert_canvas(canvas);
+        // Blit inline book illustrations non-inverted so photos & diagrams stay natural in dark mode!
+        if (panel_ == PanelMode::None) {
+            for (const auto& di : dark_preserve_imgs) {
+                canvas.blit_gray(di.x, di.y, di.gi.width, di.gi.height, di.gi.pixels.data());
+                canvas.stroke_rect(di.x - 1, di.y - 1, di.gi.width + 2, di.gi.height + 2, 1, 70);
+            }
+        }
+    }
+
     display_.present(canvas.data(), do_full ? RefreshMode::FullFlash : RefreshMode::QualityPartial);
 }
 
@@ -1541,12 +1594,12 @@ void ReaderView::render_main_menu(Canvas& canvas) {
 
     canvas.draw_hline(40, top + 114, W - 80, 210);
 
-    // 5 clean official E-Ink bottom tabs (pure black, bold size)
-    const char* tabs[5] = {"目录", "搜本书", "亮度", "Aa 排版", "刷新"};
-    int col_w = W / 5;
-    for (int i = 0; i < 5; ++i) {
-        int tw = font_.measure_width(tabs[i], 30);
-        font_.draw_text(canvas, i * col_w + (col_w - tw) / 2, top + 190, tabs[i], 30, 0);
+    // 6 clean official E-Ink bottom tabs (pure black, bold size)
+    const char* tabs[6] = {"目录", "搜本书", "亮度", "Aa 排版", cfg_.dark_mode ? "日间" : "夜间", "刷新"};
+    int col_w = W / 6;
+    for (int i = 0; i < 6; ++i) {
+        int tw = font_.measure_width(tabs[i], 28);
+        font_.draw_text(canvas, i * col_w + (col_w - tw) / 2, top + 190, tabs[i], 28, 0);
     }
 }
 
