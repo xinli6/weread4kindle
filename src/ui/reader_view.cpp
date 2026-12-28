@@ -176,16 +176,35 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
     }
     error_msg_.clear();
     cur_blocks_ = Paginator::html_to_blocks(html, book_.book_id);
-    // Only probe already-cached images here; uncached images lazy-load on the current page in render_page()
-    // so image-heavy chapters & WeChat MP articles open and clear cache instantly without freezing!
-    for (auto& blk : cur_blocks_) {
-        if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty() &&
-            (blk.orig_w <= 0 || blk.orig_h <= 0)) {
-            std::string img_path = api_.cached_image_path(book_.book_id, blk.image_url);
-            if (!img_path.empty()) {
-                probe_image_size(img_path, blk.orig_w, blk.orig_h);
+    // Filter out publisher transparent spacer PNGs (e.g. CSS bleed-pic shims) and probe cached image sizes.
+    // Removing leading spacer PNGs before pagination also lets chapter-title deduplication work cleanly!
+    {
+        std::vector<ContentBlock> filtered;
+        filtered.reserve(cur_blocks_.size());
+        bool seen_body_text = false;
+        for (size_t i = 0; i < cur_blocks_.size(); ++i) {
+            auto& blk = cur_blocks_[i];
+            if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
+                std::string img_path = api_.cached_image_path(book_.book_id, blk.image_url);
+                // For leading decorative/spacer images before any body text, fetch once if online to inspect
+                if (img_path.empty() && !seen_body_text && i < 3) {
+                    api_.fetch_image(book_.book_id, blk.image_url, img_path);
+                }
+                if (!img_path.empty()) {
+                    if (is_transparent_spacer_image(img_path)) {
+                        log_info("ReaderView", "Skipped transparent spacer PNG: " + blk.image_url);
+                        continue;
+                    }
+                    if (blk.orig_w <= 0 || blk.orig_h <= 0) {
+                        probe_image_size(img_path, blk.orig_w, blk.orig_h);
+                    }
+                }
+            } else if (blk.kind == ContentBlock::Kind::Paragraph && !blk.text.empty()) {
+                seen_body_text = true;
             }
+            filtered.push_back(std::move(blk));
         }
+        cur_blocks_ = std::move(filtered);
     }
     repaginate_current();
 

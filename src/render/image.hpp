@@ -27,4 +27,8 @@ bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& o
 // Fast probe image dimensions without decoding full pixels.
 bool probe_image_size(const std::string& path, int& out_w, int& out_h);
 
+// Returns true if the image has an alpha channel and is completely (or >99.9%) transparent
+// (e.g. publisher CSS bleed-pic spacer PNGs). Returns false immediately for opaque JPEGs/PNGs.
+bool is_transparent_spacer_image(const std::string& path);
+
 } // namespace wr

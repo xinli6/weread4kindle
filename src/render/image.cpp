@@ -17,11 +17,35 @@ bool probe_image_size(const std::string& path, int& out_w, int& out_h) {
     return stbi_info(path.c_str(), &out_w, &out_h, &comp) != 0 && out_w > 0 && out_h > 0;
 }
 
+bool is_transparent_spacer_image(const std::string& path) {
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info(path.c_str(), &w, &h, &comp) || w <= 0 || h <= 0) return false;
+    // Fast exit: JPEGs and opaque 1/3-channel PNGs have no alpha channel
+    if (comp != 2 && comp != 4) return false;
+
+    unsigned char* raw = stbi_load(path.c_str(), &w, &h, &comp, 2);
+    if (!raw) return false;
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    size_t visible = 0;
+    const size_t threshold = std::max<size_t>(1, total / 1000); // >0.1% visible pixels = real image
+    for (size_t i = 0; i < total; ++i) {
+        if (raw[i * 2 + 1] > 12) {
+            if (++visible >= threshold) {
+                stbi_image_free(raw);
+                return false;
+            }
+        }
+    }
+    stbi_image_free(raw);
+    return true;
+}
+
 bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& out,
                      ImageFitMode fit, int rotate_deg, bool allow_upscale,
                      bool enhance_contrast) {
     int sw = 0, sh = 0, comp = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &sw, &sh, &comp, 1);
+    // Decode as 2-channel Gray+Alpha so transparent PNGs composite cleanly onto white (255)
+    unsigned char* raw = stbi_load(path.c_str(), &sw, &sh, &comp, 2);
     if (!raw || sw <= 0 || sh <= 0) {
         if (raw) stbi_image_free(raw);
         return false;
@@ -74,7 +98,11 @@ bool load_eink_image(const std::string& path, int max_w, int max_h, GrayImage& o
         else if (rot == 270) { rx = sw - 1 - ey;   ry = ex; }
         rx = std::clamp(rx, 0, sw - 1);
         ry = std::clamp(ry, 0, sh - 1);
-        return raw[static_cast<size_t>(ry) * sw + rx];
+        size_t idx = (static_cast<size_t>(ry) * sw + rx) * 2;
+        int g = raw[idx];
+        int a = raw[idx + 1];
+        if (a == 255) return g;
+        return (g * a + 255 * (255 - a)) / 255;
     };
 
     std::vector<int16_t> buf(static_cast<size_t>(dw) * dh, 255);
