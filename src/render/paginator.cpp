@@ -286,6 +286,10 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
     bool in_tag = false;
     bool skip_block = false;
     bool in_heading = false;
+    bool has_dual_script = (html.find("wr-traditional") != std::string::npos &&
+                            html.find("wr-simplified") != std::string::npos);
+    int skip_hidden_depth = 0;
+    std::string skip_hidden_tag;
     std::string tag;
     std::vector<std::string> bold_tag_stack;
     std::vector<InlineImageRef> cur_inline_imgs;
@@ -322,10 +326,25 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
                     tlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(tc))));
                 }
                 bool self_closing = (!tag.empty() && tag.back() == '/');
+                if (skip_hidden_depth > 0) {
+                    if (!self_closing && tlow == skip_hidden_tag) {
+                        ++skip_hidden_depth;
+                    } else if (!tlow.empty() && tlow[0] == '/' && tlow.substr(1) == skip_hidden_tag) {
+                        --skip_hidden_depth;
+                    }
+                    continue;
+                }
                 if (tlow == "style" || tlow == "script" || tlow == "head") {
                     skip_block = true;
                 } else if (tlow == "/style" || tlow == "/script" || tlow == "/head") {
                     skip_block = false;
+                } else if (!skip_block && !self_closing && !tlow.empty() && tlow[0] != '/' &&
+                           ((has_dual_script && tag.find("wr-simplified") != std::string::npos) ||
+                            tag.find("display:none") != std::string::npos ||
+                            tag.find("display: none") != std::string::npos)) {
+                    flush_para();
+                    skip_hidden_tag = tlow;
+                    skip_hidden_depth = 1;
                 } else if (tlow == "img" && !skip_block) {
                     // Skip inline footnote icons
                     if (tag.find("qqreader-footnote") == std::string::npos) {
@@ -395,7 +414,7 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
             }
             continue;
         }
-        if (skip_block) continue;
+        if (skip_block || skip_hidden_depth > 0) continue;
         if (c == '\r') continue;
         if (c == '\n') {
             if (html.find('<') == std::string::npos) {

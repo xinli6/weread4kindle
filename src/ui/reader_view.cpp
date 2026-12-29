@@ -37,6 +37,7 @@ bool ReaderView::open_book(const BookItem& book) {
     notes_page_ = 0;
     notes_status_.clear();
     bookmarks_.clear();
+    bookmarks_synced_ = false;
     bookmarks_page_ = 0;
     load_bookmarks();
     bs_query_.clear();
@@ -692,7 +693,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 if (ev.x < 146) {
                     if (toc_tab_ != TocTab::Chapters) { toc_tab_ = TocTab::Chapters; dirty_ = true; }
                 } else if (ev.x >= 146 && ev.x < 306) {
-                    if (toc_tab_ != TocTab::Bookmarks) { toc_tab_ = TocTab::Bookmarks; dirty_ = true; }
+                    if (toc_tab_ != TocTab::Bookmarks) {
+                        toc_tab_ = TocTab::Bookmarks;
+                        if (!bookmarks_synced_) sync_cloud_bookmarks(false);
+                        dirty_ = true;
+                    }
                 } else if (ev.x >= 306 && ev.x < 476) {
                     toc_tab_ = TocTab::Notes;
                     if (!notes_loaded_) load_book_notes(false);
@@ -714,6 +719,9 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
                         toggle_current_bookmark();
                         bookmarks_page_ = 0;
+                        dirty_ = true;
+                    } else if (ev.x >= x_mode - 8 && ev.x < x_cur - 8) {
+                        sync_cloud_bookmarks(true);
                         dirty_ = true;
                     }
                 } else {
@@ -758,8 +766,10 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     size_t idx = static_cast<size_t>(bookmarks_page_ * bm_per_page + row);
                     if (idx < bookmarks_.size()) {
                         if (ev.x >= W - 156) {
+                            std::string bid = bookmarks_[idx].bookmark_id;
                             bookmarks_.erase(bookmarks_.begin() + static_cast<ptrdiff_t>(idx));
                             save_bookmarks();
+                            if (!bid.empty()) api_.remove_bookmark(bid);
                             dirty_ = true;
                         } else {
                             jump_to_bookmark(bookmarks_[idx]);
@@ -2029,6 +2039,7 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
         draw_hdr_btn(x_close, 96, "关闭", false);
     } else if (toc_tab_ == TocTab::Bookmarks) {
         bool has_cur_bm = (find_current_page_bookmark_idx() >= 0);
+        draw_hdr_btn(x_mode, 156, "同步云端", false);
         draw_hdr_btn(x_cur,  124, has_cur_bm ? "删本页" : "+本页", has_cur_bm);
         draw_hdr_btn(x_close, 96, "关闭", false);
     } else {
@@ -3635,7 +3646,8 @@ void ReaderView::load_bookmarks() {
     if (!Json::parse(ss.str(), j) || !j.is_array()) return;
     for (const auto& item : j.as_array()) {
         if (!item.is_object()) continue;
-        BookmarkItem bm;
+        PageBookmarkItem bm;
+        bm.bookmark_id = item["bookmark_id"].as_string();
         bm.chapter_uid = item["chapter_uid"].as_int(0);
         bm.char_offset = item["char_offset"].as_int(0);
         bm.chapter_title = item["chapter_title"].as_string();
@@ -3655,6 +3667,7 @@ void ReaderView::save_bookmarks() const {
     Json arr = Json::array();
     for (const auto& bm : bookmarks_) {
         Json o = Json::object();
+        if (!bm.bookmark_id.empty()) o["bookmark_id"] = bm.bookmark_id;
         o["chapter_uid"] = bm.chapter_uid;
         o["char_offset"] = bm.char_offset;
         o["chapter_title"] = bm.chapter_title;
@@ -3664,6 +3677,53 @@ void ReaderView::save_bookmarks() const {
     }
     std::ofstream ofs(p);
     if (ofs.is_open()) ofs << arr.dump(2) << "\n";
+}
+
+void ReaderView::sync_cloud_bookmarks(bool force) {
+    if (book_.book_id.empty()) return;
+    if (bookmarks_synced_ && !force) return;
+
+    // 1. Push any local-only offline bookmarks up to WeRead cloud first
+    for (auto& bm : bookmarks_) {
+        if (!bm.bookmark_id.empty()) continue;
+        int ch_idx = 0;
+        for (const auto& c : chapters_) {
+            if (c.chapter_uid == bm.chapter_uid) { ch_idx = c.chapter_idx; break; }
+        }
+        std::string new_id;
+        if (api_.add_page_bookmark(book_.book_id, bm.chapter_uid, ch_idx, book_.version,
+                                   bm.char_offset, bm.snippet, new_id) && !new_id.empty()) {
+            bm.bookmark_id = new_id;
+        }
+    }
+
+    // 2. Pull cloud page bookmarks (type=0) and merge cleanly with local offline entries
+    std::vector<PageBookmarkItem> cloud;
+    if (!api_.fetch_page_bookmarks(book_.book_id, chapters_, cloud)) {
+        return;
+    }
+    bookmarks_synced_ = true;
+
+    std::vector<PageBookmarkItem> merged = std::move(cloud);
+    for (const auto& local_bm : bookmarks_) {
+        // Keep only unsynced local-only bookmarks (synced deletions from other devices stay deleted!)
+        if (!local_bm.bookmark_id.empty()) continue;
+        bool dup = false;
+        for (const auto& cm : merged) {
+            if (cm.chapter_uid == local_bm.chapter_uid &&
+                std::abs(cm.char_offset - local_bm.char_offset) < 16) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) merged.push_back(local_bm);
+    }
+
+    std::sort(merged.begin(), merged.end(), [](const PageBookmarkItem& a, const PageBookmarkItem& b) {
+        return a.created_at > b.created_at;
+    });
+    bookmarks_ = std::move(merged);
+    save_bookmarks();
 }
 
 int ReaderView::find_current_page_bookmark_idx() const {
@@ -3698,17 +3758,19 @@ void ReaderView::toggle_current_bookmark() {
     }
     int existing = find_current_page_bookmark_idx();
     if (existing >= 0) {
+        std::string bid = bookmarks_[static_cast<size_t>(existing)].bookmark_id;
         bookmarks_.erase(bookmarks_.begin() + existing);
         save_bookmarks();
-        toast_msg_ = "已取消书签";
+        bool cloud_ok = (!bid.empty() && api_.remove_bookmark(bid));
+        toast_msg_ = cloud_ok ? "已取消书签(已同步)" : "已取消书签";
         return;
     }
 
     const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
     const auto& pg = pages_[static_cast<size_t>(cur_page_)];
-    BookmarkItem bm;
+    PageBookmarkItem bm;
     bm.chapter_uid = ch.chapter_uid;
-    bm.char_offset = pg.start_char_offset;
+    bm.char_offset = static_cast<int>(pg.start_char_offset);
     bm.chapter_title = ch.title;
     bm.created_at = static_cast<int64_t>(std::time(nullptr));
 
@@ -3723,12 +3785,17 @@ void ReaderView::toggle_current_bookmark() {
     if (raw.empty() && !pg.images.empty()) raw = "[插图页]";
     bm.snippet = raw;
 
+    std::string cloud_id;
+    bool synced = api_.add_page_bookmark(book_.book_id, ch.chapter_uid, ch.chapter_idx, book_.version,
+                                         bm.char_offset, bm.snippet, cloud_id);
+    if (synced && !cloud_id.empty()) bm.bookmark_id = cloud_id;
+
     bookmarks_.insert(bookmarks_.begin(), std::move(bm));
     save_bookmarks();
-    toast_msg_ = "已添加书签";
+    toast_msg_ = synced ? "已添加书签(已同步)" : "已添加书签(离线)";
 }
 
-void ReaderView::jump_to_bookmark(const BookmarkItem& bm) {
+void ReaderView::jump_to_bookmark(const PageBookmarkItem& bm) {
     int target_pos = -1;
     for (int i = 0; i < static_cast<int>(chapters_.size()); ++i) {
         if (chapters_[static_cast<size_t>(i)].chapter_uid == bm.chapter_uid) {

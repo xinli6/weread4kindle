@@ -83,6 +83,15 @@ struct BookSearchHit {
     std::string keyword;
 };
 
+struct PageBookmarkItem {
+    std::string bookmark_id; // WeRead cloud bookmarkId (empty if created offline before sync)
+    int chapter_uid = 0;
+    int char_offset = 0;
+    std::string chapter_title;
+    std::string snippet;
+    int64_t created_at = 0;
+};
+
 struct BookNoteItem {
     std::string bookmark_id; // WeRead bookmarkId (for deletion/sync)
     int chapter_uid = 0;
@@ -183,6 +192,11 @@ public:
     bool fetch_book_notes(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
                           std::vector<BookNoteItem>& out, std::string* err = nullptr);
     void save_book_notes(const std::string& book_id, const std::vector<BookNoteItem>& notes) const;
+    bool fetch_page_bookmarks(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                              std::vector<PageBookmarkItem>& out, std::string* err = nullptr);
+    bool add_page_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
+                           int char_offset, const std::string& snippet,
+                           std::string& out_bookmark_id, std::string* err = nullptr);
     bool add_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
                       int start_offset, int end_offset, const std::string& mark_text,
                       std::string& out_bookmark_id, std::string* err = nullptr);

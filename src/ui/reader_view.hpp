@@ -86,20 +86,14 @@ private:
     void sort_book_notes();
     void jump_to_note(const BookNoteItem& note);
 
-    // Local per-book bookmarks (offline instant save & reflow-safe char_offset jump)
-    struct BookmarkItem {
-        int chapter_uid = 0;
-        int char_offset = 0;
-        std::string chapter_title;
-        std::string snippet;
-        int64_t created_at = 0;
-    };
+    // Per-book bookmarks (local offline cache + two-way WeRead cloud sync via type=0)
     std::string bookmarks_file_path() const;
     void load_bookmarks();
     void save_bookmarks() const;
+    void sync_cloud_bookmarks(bool force = false);
     int find_current_page_bookmark_idx() const;
     void toggle_current_bookmark();
-    void jump_to_bookmark(const BookmarkItem& bm);
+    void jump_to_bookmark(const PageBookmarkItem& bm);
 
     // Native-grade text selection & highlighting helpers
     struct PageCharBox {
@@ -171,7 +165,8 @@ private:
     bool notes_loaded_ = false;
     int notes_page_ = 0;
     std::string notes_status_;
-    std::vector<BookmarkItem> bookmarks_;
+    std::vector<PageBookmarkItem> bookmarks_;
+    bool bookmarks_synced_ = false;
     int bookmarks_page_ = 0;
 
     // In-book full-text instant search state

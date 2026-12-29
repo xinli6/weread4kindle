@@ -1964,6 +1964,137 @@ void WeReadApi::save_book_notes(const std::string& book_id, const std::vector<Bo
     if (ofs.is_open()) ofs << cj.dump();
 }
 
+bool WeReadApi::fetch_page_bookmarks(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
+                                     std::vector<PageBookmarkItem>& out, std::string* err) {
+    out.clear();
+    if (book_id.empty() || !http_.has_network_route()) return false;
+
+    std::map<int, std::string> ch_titles;
+    for (const auto& ch : chapters) ch_titles[ch.chapter_uid] = ch.title;
+
+    auto parse_range_start = [](const std::string& range) -> int {
+        size_t dash = range.find('-');
+        std::string first = (dash == std::string::npos) ? range : range.substr(0, dash);
+        return first.empty() ? 0 : std::atoi(first.c_str());
+    };
+    auto unwrap_bm = [](const Json& j) -> const Json& {
+        if (j["updated"].is_array()) return j;
+        if (j["data"].is_object() && j["data"]["updated"].is_array()) return j["data"];
+        return j;
+    };
+
+    std::string enc_id;
+    for (unsigned char c : book_id) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            enc_id.push_back(static_cast<char>(c));
+        } else {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", c);
+            enc_id += buf;
+        }
+    }
+    std::map<std::string, std::string> bm_headers = {{"Referer", ""}};
+    auto try_get = [&](const std::string& url, Json& out_j) -> bool {
+        auto r = http_.get(url, bm_headers);
+        if (!r.ok()) return false;
+        if (!Json::parse(r.body, out_j) || !out_j.is_object()) return false;
+        int ec = out_j["errCode"].as_int(0);
+        if (ec == 0) ec = out_j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.get(url, bm_headers);
+            if (!r.ok() || !Json::parse(r.body, out_j) || !out_j.is_object()) return false;
+            ec = out_j["errCode"].as_int(0);
+            if (ec == 0) ec = out_j["errcode"].as_int(0);
+        }
+        return ec == 0 && unwrap_bm(out_j)["updated"].is_array();
+    };
+
+    Json bm_j;
+    if (!try_get("https://weread.qq.com/web/book/bookmarklist?bookId=" + enc_id, bm_j) &&
+        !try_get("https://i.weread.qq.com/book/bookmarklist?bookId=" + enc_id, bm_j)) {
+        if (err) *err = "获取云端书签失败";
+        return false;
+    }
+
+    const Json& payload = unwrap_bm(bm_j);
+    if (payload["chapters"].is_array()) {
+        for (const auto& ch : payload["chapters"].as_array()) {
+            if (!ch.is_object()) continue;
+            int cuid = ch["chapterUid"].as_int(0);
+            std::string ctitle = ch["title"].as_string();
+            if (cuid > 0 && !ctitle.empty() && ch_titles.find(cuid) == ch_titles.end()) {
+                ch_titles[cuid] = ctitle;
+            }
+        }
+    }
+
+    for (const auto& item : payload["updated"].as_array()) {
+        if (!item.is_object()) continue;
+        // type == 0 is a page bookmark (not a text highlight)
+        if (!item["type"].is_number() || item["type"].as_int(1) != 0) continue;
+        PageBookmarkItem bm;
+        bm.bookmark_id = item["bookmarkId"].as_string();
+        bm.chapter_uid = item["chapterUid"].as_int(0);
+        bm.char_offset = parse_range_start(item["range"].as_string());
+        bm.chapter_title = item["chapterName"].as_string();
+        if (bm.chapter_title.empty()) {
+            auto it = ch_titles.find(bm.chapter_uid);
+            if (it != ch_titles.end()) bm.chapter_title = it->second;
+        }
+        bm.snippet = item["markText"].as_string();
+        bm.created_at = item["createTime"].as_int64(0);
+        if (bm.chapter_uid > 0) out.push_back(std::move(bm));
+    }
+    log_info("WeReadApi", "Fetched " + std::to_string(out.size()) + " cloud page bookmarks for " + book_id);
+    return true;
+}
+
+bool WeReadApi::add_page_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
+                                  int char_offset, const std::string& snippet,
+                                  std::string& out_bookmark_id, std::string* err) {
+    out_bookmark_id.clear();
+    if (book_id.empty() || chapter_uid <= 0 || !http_.has_network_route()) return false;
+
+    std::string safe_text = snippet.empty() ? "书签" : snippet;
+    Json req = Json::object();
+    req["bookId"] = book_id;
+    req["chapterUid"] = chapter_uid;
+    req["chapterIdx"] = chapter_idx;
+    req["bookVersion"] = book_version;
+    req["type"] = 0;
+    req["style"] = 0;
+    req["colorStyle"] = 0;
+    int off = std::max(0, char_offset);
+    req["range"] = std::to_string(off) + "-" + std::to_string(off + 1);
+    req["markText"] = base64_encode(safe_text);
+    std::string payload = req.dump();
+
+    auto r = http_.post_json("https://weread.qq.com/web/book/addBookmark", payload);
+    Json j;
+    if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+        int ec = j["errCode"].as_int(0);
+        if (ec == 0) ec = j["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.post_json("https://weread.qq.com/web/book/addBookmark", payload);
+            if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) {
+                if (err) *err = "书签同步失败";
+                return false;
+            }
+        }
+        std::string bid = j["bookmarkId"].as_string();
+        if (!bid.empty() || j["succ"].as_int(0) == 1) {
+            out_bookmark_id = bid;
+            log_info("WeReadApi", "Synced cloud page bookmark id=" + out_bookmark_id + " ch=" + std::to_string(chapter_uid));
+            return true;
+        }
+        log_warn("WeReadApi", "addBookmark(type=0) failed: " + r.body.substr(0, 200));
+        if (err) *err = j["errMsg"].as_string("书签同步失败");
+        return false;
+    }
+    if (err) *err = "书签同步失败（网络异常）";
+    return false;
+}
+
 bool WeReadApi::add_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,
                              int start_offset, int end_offset, const std::string& mark_text,
                              std::string& out_bookmark_id, std::string* err) {
