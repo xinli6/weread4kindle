@@ -2,6 +2,7 @@
 #include "core/config.hpp"
 #include "weread/http_client.hpp"
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -38,21 +39,27 @@ public:
 
     // Force immediate sync (e.g., chapter change, exit book, manual sync button)
     bool sync_now(int64_t now_epoch_sec);
-    int flush_offline_queue();
+    // Non-blocking 35s-paced replay of 1 compacted offline record when online.
+    // Safe to call from App main loop on any screen (Shelf, Reader, Wake +4s, etc.).
+    int flush_offline_queue(int64_t now_epoch_sec = 0);
 
     int total_session_seconds() const { return total_session_sec_; }
     int pending_queue_size() const { return static_cast<int>(offline_queue_.size()); }
+    int pending_queue_seconds() const;
     const std::string& last_sync_status() const { return last_status_; }
     bool get_queued_position(const std::string& book_id, int& out_chapter_uid,
                              int& out_chapter_offset, int& out_progress_pct) const;
 
 private:
-    bool send_record(const SyncRecord& rec);
+    bool send_record(const SyncRecord& rec, bool use_current_time, bool& out_network_error);
+    std::string ensure_reader_psvts(const std::string& book_id, int64_t fallback_ts);
+    void compact_queue();
     void load_queue();
     void save_queue() const;
 
     HttpClient& http_;
     const AppConfig& cfg_;
+    std::map<std::string, std::string> psvts_cache_;
 
     bool active_ = false;
     bool sleeping_ = false;
@@ -66,6 +73,8 @@ private:
     int64_t last_tick_sec_ = 0;
     int64_t last_activity_sec_ = 0;
     int64_t last_sync_sec_ = 0;
+    int64_t last_send_sec_ = 0;
+    int64_t wake_defer_until_ = 0;
     int pending_read_sec_ = 0;
     int total_session_sec_ = 0;
 

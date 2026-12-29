@@ -76,6 +76,11 @@ int App::run() {
             continue;
         }
 
+        // Background 35s-paced offline reading time replay on any screen (Shelf, Reader, Wake +4s)
+        if (sync_ && screen_ != Screen::Login) {
+            sync_->flush_offline_queue(now);
+        }
+
 #ifdef TARGET_KINDLE
         // Keep Kindle awake while background offline downloads are actively running
         if (download_mgr_ && download_mgr_->has_pending_work() && (now - last_dl_keepalive_ >= 30)) {
