@@ -8,11 +8,10 @@
 #include "render/paginator.hpp"
 #include "ui/pinyin_engine.hpp"
 #include "weread/api.hpp"
+#include "weread/download_manager.hpp"
 #include "weread/sync.hpp"
-#include <atomic>
 #include <set>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace wr {
@@ -25,8 +24,8 @@ enum class ReaderAction {
 
 class ReaderView {
 public:
-    ReaderView(WeReadApi& api, SyncService& sync, FontEngine& font, PinyinEngine& pinyin,
-               AppConfig& cfg, Display& display, Input& input);
+    ReaderView(WeReadApi& api, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
+               PinyinEngine& pinyin, AppConfig& cfg, Display& display, Input& input);
     ~ReaderView();
 
     bool open_book(const BookItem& book);
@@ -57,7 +56,6 @@ private:
     void update_sync_position();
     void prefetch_next_chapter();
     void start_background_download(bool force_refresh = false);
-    void stop_background_download();
     void run_font_download(Canvas& canvas, int font_idx);
     std::string current_font_display_name() const;
 
@@ -113,6 +111,7 @@ private:
     void jump_toc_to_current();
 
     WeReadApi& api_;
+    DownloadManager& download_mgr_;
     SyncService& sync_;
     FontEngine& font_;
     PinyinEngine& pinyin_;
@@ -216,13 +215,9 @@ private:
     std::string error_msg_;
     std::string toast_msg_;
 
-    // Background full-book download state (no blocking popup!)
-    std::thread dl_thread_;
-    std::atomic<bool> dl_active_{false};
-    std::atomic<bool> dl_cancel_{false};
-    std::atomic<int> dl_done_{0};
-    std::atomic<int> dl_total_{0};
+    // Background download progress tracking for footer updates (owned by DownloadManager!)
     int last_rendered_dl_done_ = -1;
+    std::string last_rendered_dl_book_;
 };
 
 } // namespace wr

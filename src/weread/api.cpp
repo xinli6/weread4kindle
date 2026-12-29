@@ -832,9 +832,12 @@ bool WeReadApi::fetch_chapter_content(const std::string& book_id, int chapter_ui
             std::ostringstream ss;
             ss << ifs.rdbuf();
             std::string cached = ss.str();
-            // Auto-ignore previously cached short trial previews ending in "..." so VIP/purchased
-            // accounts always re-fetch the full chapter!
-            bool stale_preview = (cached.size() < 900 && cached.find("...") != std::string::npos);
+            // Auto-ignore previously cached short trial/paywall previews so VIP/purchased
+            // accounts always re-fetch the full chapter (strict check so short chapters with "..." still cache!)
+            bool stale_preview = (cached.size() < 600 &&
+                                  (cached.find("试读") != std::string::npos ||
+                                   cached.find("购买后") != std::string::npos ||
+                                   cached.find("开通会员") != std::string::npos));
             if (!cached.empty() && !stale_preview) {
                 out_html = std::move(cached);
                 return true;
@@ -926,8 +929,11 @@ bool WeReadApi::fetch_chapter_content(const std::string& book_id, int chapter_ui
         return false;
     }
 
-    // Do not permanently cache short trial/paywall preview snippets (ending with "...")
-    bool looks_like_preview = (out_html.size() < 900 && out_html.find("...") != std::string::npos);
+    // Do not permanently cache short trial/paywall preview notices
+    bool looks_like_preview = (out_html.size() < 600 &&
+                               (out_html.find("试读") != std::string::npos ||
+                                out_html.find("购买后") != std::string::npos ||
+                                out_html.find("开通会员") != std::string::npos));
     if (!looks_like_preview) {
         std::ofstream ofs(cache_path);
         if (ofs.is_open()) ofs << out_html;
@@ -1046,33 +1052,112 @@ int WeReadApi::download_full_book(const BookItem& book, const std::vector<Chapte
         std::string marker = cfg_.cache_dir() + "/" + book.book_id + "/.offline";
         std::remove(marker.c_str());
     }
+
+    auto download_one = [&](const ChapterInfo& ch, bool force) -> bool {
+        std::string html;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (fetch_chapter_content(book.book_id, ch.chapter_uid, book.format, html, nullptr, force, ch.review_id)) {
+                // Verify file actually landed on disk (e.g. skip trial-only notice that wasn't cached)
+                if (is_chapter_cached(book.book_id, ch.chapter_uid, ch.review_id)) {
+                    auto blocks = Paginator::html_to_blocks(html, book.book_id);
+                    for (const auto& blk : blocks) {
+                        if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
+                            std::string img_path;
+                            fetch_image(book.book_id, blk.image_url, img_path);
+                        }
+                    }
+                    return true;
+                }
+            }
+            if (attempt == 0) {
+                ::usleep(350000);
+            }
+        }
+        // Empty 0-word publisher divider/placeholder chapters should not block full-book offline status
+        if (ch.word_count == 0 && ch.review_id.empty() && book.book_id.rfind("MP_", 0) != 0) {
+            std::string cp = chapter_cache_path(book.book_id, ch.chapter_uid);
+            std::ofstream ofs(cp);
+            if (ofs.is_open()) {
+                ofs << "<p></p>";
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const useconds_t pacing_us = (total > 200) ? 350000 : 250000;
+    std::vector<int> failed_indices;
+    bool cancelled = false;
+    bool rate_limited = false;
+    int consecutive_fails = 0;
+
     for (int i = 0; i < total; ++i) {
         const auto& ch = chapters[static_cast<size_t>(i)];
         bool was_cached = !force_refresh && is_chapter_cached(book.book_id, ch.chapter_uid, ch.review_id);
-        std::string html;
-        if (fetch_chapter_content(book.book_id, ch.chapter_uid, book.format, html, nullptr, force_refresh, ch.review_id)) {
+        if (download_one(ch, force_refresh)) {
             ++done;
-            // Also cache all illustrations in this chapter for complete offline reading
-            auto blocks = Paginator::html_to_blocks(html, book.book_id);
-            for (const auto& blk : blocks) {
-                if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
-                    std::string img_path;
-                    fetch_image(book.book_id, blk.image_url, img_path);
+            consecutive_fails = 0;
+        } else {
+            ++consecutive_fails;
+            failed_indices.push_back(i);
+            log_warn("WeReadApi", "Chapter download failed (" + std::to_string(consecutive_fails) +
+                                  " in a row): " + book.book_id + " #" + std::to_string(ch.chapter_uid));
+
+            // Circuit breaker: after 5 consecutive failures, renew session + cool down 3s and test once;
+            // if still failing, abort immediately instead of spinning through hundreds of chapters!
+            if (consecutive_fails >= 5) {
+                log_warn("WeReadApi", "5 consecutive failures — cooling down 3s and retrying session for " + book.book_id);
+                try_renew_session();
+                ::usleep(3000000);
+                if (download_one(ch, false)) {
+                    ++done;
+                    failed_indices.pop_back();
+                    consecutive_fails = 0;
+                } else {
+                    log_warn("WeReadApi", "Rate limit / network block confirmed; stopping download early for " +
+                                          book.book_id + " at " + std::to_string(done) + "/" + std::to_string(total));
+                    rate_limited = true;
+                    break;
                 }
             }
         }
-        if (cb && !cb(i + 1, total, ch.title)) {
+        if (cb && !cb(done, total, ch.title)) {
             log_info("WeReadApi", "Full-book download cancelled at chapter " + std::to_string(i + 1));
+            cancelled = true;
             break;
         }
         if (!was_cached) {
-            ::usleep(80000); // 80ms polite pacing
+            ::usleep(pacing_us); // Gentle pacing to avoid WeRead web API rate limiting
         }
     }
-    if (total > 0 && done >= total) {
+
+    // Final retry pass ONLY for isolated transient failures (never after rate-limit circuit break!)
+    if (!cancelled && !rate_limited && !failed_indices.empty() && failed_indices.size() <= 15) {
+        ::usleep(1000000);
+        int retry_consec_fail = 0;
+        for (int idx : failed_indices) {
+            const auto& ch = chapters[static_cast<size_t>(idx)];
+            if (download_one(ch, false)) {
+                ++done;
+                retry_consec_fail = 0;
+            } else if (++retry_consec_fail >= 3) {
+                break;
+            }
+            if (cb && !cb(done, total, ch.title)) {
+                cancelled = true;
+                break;
+            }
+            ::usleep(pacing_us);
+        }
+    }
+
+    if (!cancelled && total > 0 && done >= total) {
         std::string marker = cfg_.cache_dir() + "/" + book.book_id + "/.offline";
         std::ofstream ofs(marker);
         if (ofs.is_open()) ofs << done << "\n";
+        log_info("WeReadApi", "Marked book offline complete: " + book.book_id + " (" + std::to_string(done) + "/" + std::to_string(total) + ")");
+    } else if (!cancelled) {
+        log_warn("WeReadApi", "Book offline incomplete: " + book.book_id + " (" + std::to_string(done) + "/" + std::to_string(total) + ")");
     }
     return done;
 }

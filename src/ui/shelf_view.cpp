@@ -34,16 +34,57 @@ std::vector<std::string> wrap_two_lines(const std::string& text, FontEngine& fon
 }
 } // namespace
 
-ShelfView::ShelfView(WeReadApi& api, FontEngine& font)
-    : api_(api), font_(font) {}
+ShelfView::ShelfView(WeReadApi& api, DownloadManager& download_mgr, FontEngine& font)
+    : api_(api), download_mgr_(download_mgr), font_(font) {}
 
 void ShelfView::enter(bool prefer_cache) {
     page_ = 0;
+    partial_refresh_next_ = false;
     reload(prefer_cache);
 }
 
 void ShelfView::resume() {
+    partial_refresh_next_ = false;
     dirty_ = true;
+}
+
+void ShelfView::tick(int64_t now_sec) {
+    std::string done_bid, notice_msg;
+    if (download_mgr_.pop_notice(done_bid, notice_msg)) {
+        dl_toast_ = notice_msg;
+        dl_toast_until_ = now_sec + 6;
+        last_dl_done_ = -1;
+        last_dl_queued_ = -1;
+        last_dl_book_.clear();
+        partial_refresh_next_ = true;
+        dirty_ = true;
+        return;
+    }
+    auto sum = download_mgr_.active_summary();
+    if (sum.active) {
+        bool book_changed = (sum.book_id != last_dl_book_ || sum.queued_count != last_dl_queued_);
+        bool progress_due = (sum.done != last_dl_done_ && (now_sec - last_dl_render_time_ >= 2 || last_dl_done_ < 0));
+        if (book_changed || progress_due) {
+            last_dl_done_ = sum.done;
+            last_dl_book_ = sum.book_id;
+            last_dl_queued_ = sum.queued_count;
+            last_dl_render_time_ = now_sec;
+            partial_refresh_next_ = true;
+            dirty_ = true;
+        }
+    } else if (last_dl_done_ >= 0) {
+        last_dl_done_ = -1;
+        last_dl_queued_ = -1;
+        last_dl_render_time_ = 0;
+        last_dl_book_.clear();
+        partial_refresh_next_ = true;
+        dirty_ = true;
+    }
+    if (!dl_toast_.empty() && now_sec >= dl_toast_until_) {
+        dl_toast_.clear();
+        partial_refresh_next_ = true;
+        dirty_ = true;
+    }
 }
 
 void ShelfView::bump_book_to_top(const std::string& book_id) {
@@ -180,12 +221,32 @@ ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_boo
                 if (ev.x < 280) { detail_open_ = false; dirty_ = true; }
                 return ShelfAction::None;
             }
-            // Side-by-side buttons (y: 496..584): left [继续阅读], right [查看目录 / 返回简介]
+            // Three side-by-side buttons (y: 496..584): [继续阅读] | [离线下载] | [查看目录 / 返回简介]
             if (ev.y >= 492 && ev.y <= 596 && ev.x >= 56 && ev.x <= W - 56) {
-                if (ev.x < W / 2) {
+                int col = std::clamp((ev.x - 56) * 3 / std::max(1, W - 112), 0, 2);
+                if (col == 0) {
                     detail_open_ = false;
                     selected_book = detail_shelf_book_;
                     return ShelfAction::OpenBook;
+                } else if (col == 1) {
+                    auto st = download_mgr_.status_for(detail_shelf_book_.book_id);
+                    if (st.state == BookDownloadStatus::State::Downloading ||
+                        st.state == BookDownloadStatus::State::Queued) {
+                        download_mgr_.cancel_book(detail_shelf_book_.book_id);
+                        dl_toast_ = "正在取消《" + detail_shelf_book_.title + "》下载...";
+                        dl_toast_until_ = static_cast<int64_t>(std::time(nullptr)) + 4;
+                    } else if (api_.is_book_offline(detail_shelf_book_.book_id)) {
+                        dl_toast_ = "《" + detail_shelf_book_.title + "》已完整离线";
+                        dl_toast_until_ = static_cast<int64_t>(std::time(nullptr)) + 4;
+                    } else {
+                        if (download_mgr_.enqueue(detail_shelf_book_, detail_chapters_, false)) {
+                            dl_toast_ = "已开始后台离线《" + detail_shelf_book_.title + "》";
+                            dl_toast_until_ = static_cast<int64_t>(std::time(nullptr)) + 4;
+                        }
+                    }
+                    partial_refresh_next_ = true;
+                    dirty_ = true;
+                    return ShelfAction::None;
                 } else {
                     detail_show_toc_ = !detail_show_toc_;
                     if (detail_show_toc_ && detail_chapters_.empty()) {
@@ -296,10 +357,15 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
     font_.draw_text(canvas, (W - hw) / 2, 74, hdr, 36, 0, true);
     canvas.fill_rect(0, 114, W, 3, 0);
 
-    // Cover (left) + metadata (right)
+    // Cover (left) + metadata (right) — cache decoded HD cover in memory so progress redraws are instant!
     const int cov_x = 56, cov_y = 148, cov_w = 224, cov_h = 314;
     bool drew_cov = false;
-    if (!detail_info_.book.cover_url.empty()) {
+    if (detail_cover_book_id_ == detail_info_.book.book_id &&
+        detail_cover_cache_.width == cov_w && detail_cover_cache_.height == cov_h) {
+        canvas.blit_gray(cov_x, cov_y, detail_cover_cache_.width, detail_cover_cache_.height,
+                         detail_cover_cache_.pixels.data());
+        drew_cov = true;
+    } else if (!detail_info_.book.cover_url.empty()) {
         std::string cov_path = api_.cached_cover_path(detail_info_.book.book_id, true);
         if (cov_path.empty()) {
             api_.fetch_cover(detail_info_.book.book_id, detail_info_.book.cover_url, cov_path, true);
@@ -307,6 +373,8 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
         GrayImage gi;
         if (!cov_path.empty() && load_eink_image(cov_path, cov_w, cov_h, gi, ImageFitMode::Cover)) {
             canvas.blit_gray(cov_x, cov_y, gi.width, gi.height, gi.pixels.data());
+            detail_cover_cache_ = std::move(gi);
+            detail_cover_book_id_ = detail_info_.book.book_id;
             drew_cov = true;
         }
     }
@@ -377,23 +445,46 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
         font_.draw_text_clipped(canvas, tx, ty, tw_max, rtxt, 25, 60);
     }
 
-    // Two side-by-side action buttons: [ 继续阅读 / 开始阅读 ]  |  [ 查看目录 / 返回简介 ]
-    const int btn_gap = 28;
-    const int bw = (W - 112 - btn_gap) / 2;
+    // Three side-by-side action buttons: [ 继续阅读 ] | [ 离线下载 ] | [ 查看目录 ]
+    const int btn_gap = 20;
+    const int bw = (W - 112 - btn_gap * 2) / 3;
     const int by = 496, bh = 88;
     int bx1 = 56;
     canvas.fill_rect(bx1, by, bw, bh, 0);
     std::string blbl = (detail_shelf_book_.progress_pct > 0)
-        ? ("继续阅读 (" + std::to_string(detail_shelf_book_.progress_pct) + "%)")
+        ? ("继续阅读 " + std::to_string(detail_shelf_book_.progress_pct) + "%")
         : "开始阅读";
-    int blw = font_.measure_width(blbl, 32, true);
-    font_.draw_text(canvas, bx1 + (bw - blw) / 2, by + 56, blbl, 32, 255, true);
+    int blw = font_.measure_width(blbl, 28, true);
+    font_.draw_text(canvas, bx1 + std::max(8, (bw - blw) / 2), by + 55, blbl, 28, 255, true);
 
     int bx2 = bx1 + bw + btn_gap;
-    canvas.stroke_rect(bx2, by, bw, bh, 3, 0);
+    auto dl_st = download_mgr_.status_for(detail_shelf_book_.book_id);
+    bool is_off = api_.is_book_offline(detail_shelf_book_.book_id);
+    std::string dl_lbl;
+    if (dl_st.state == BookDownloadStatus::State::Downloading) {
+        dl_lbl = (dl_st.total > 0)
+            ? ("下载 " + std::to_string(dl_st.done) + "/" + std::to_string(dl_st.total))
+            : "获取目录...";
+    } else if (dl_st.state == BookDownloadStatus::State::Queued) {
+        dl_lbl = "排队下载中";
+    } else if (is_off) {
+        dl_lbl = "已离线";
+    } else {
+        dl_lbl = "离线下载";
+    }
+    canvas.stroke_rect(bx2, by, bw, bh, 3, is_off ? 120 : 0);
+    int dlw = font_.measure_width(dl_lbl, 28, true);
+    font_.draw_text(canvas, bx2 + std::max(8, (bw - dlw) / 2), by + 55, dl_lbl, 28, is_off ? 90 : 0, true);
+
+    int bx3 = bx2 + bw + btn_gap;
+    canvas.stroke_rect(bx3, by, bw, bh, 3, 0);
     std::string tlbl = detail_show_toc_ ? "返回简介" : "查看目录";
-    int tlw = font_.measure_width(tlbl, 32, true);
-    font_.draw_text(canvas, bx2 + (bw - tlw) / 2, by + 56, tlbl, 32, 0, true);
+    int tlw = font_.measure_width(tlbl, 28, true);
+    font_.draw_text(canvas, bx3 + std::max(8, (bw - tlw) / 2), by + 55, tlbl, 28, 0, true);
+
+    if (!dl_toast_.empty()) {
+        font_.draw_text_clipped(canvas, 56, 608, W - 112, dl_toast_, 22, 60);
+    }
 
     canvas.draw_hline(56, 616, W - 112, 180);
     std::string sec_hdr = detail_show_toc_
@@ -555,14 +646,24 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
             // Crisp cover frame border
             canvas.stroke_rect(cx, cy, cover_w, cover_h, 2, 30);
 
-            // Offline downloaded badge in top-left corner of cover
-            if (api_.is_book_offline(b.book_id)) {
-                const std::string dl_badge = "已下载";
+            // Offline / live background download badge in top-left corner of cover
+            auto dl_st = download_mgr_.status_for(b.book_id);
+            std::string dl_badge;
+            if (dl_st.state == BookDownloadStatus::State::Downloading) {
+                dl_badge = (dl_st.total > 0)
+                    ? ("下载 " + std::to_string(dl_st.done) + "/" + std::to_string(dl_st.total))
+                    : "下载中...";
+            } else if (dl_st.state == BookDownloadStatus::State::Queued) {
+                dl_badge = "排队中";
+            } else if (api_.is_book_offline(b.book_id)) {
+                dl_badge = "已下载";
+            }
+            if (!dl_badge.empty()) {
                 int bw = font_.measure_width(dl_badge, 20);
-                int pill_w = bw + 16;
+                int pill_w = std::min(cover_w - 12, bw + 16);
                 int pill_h = 30;
                 canvas.fill_rect(cx + 6, cy + 6, pill_w, pill_h, 0);
-                font_.draw_text(canvas, cx + 14, cy + 28, dl_badge, 20, 255);
+                font_.draw_text_clipped(canvas, cx + 14, cy + 28, pill_w - 12, dl_badge, 20, 255);
             }
 
             // Reading progress pill in bottom-right corner of cover (official WeRead E-Ink style)
@@ -595,23 +696,46 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
         }
     }
 
-    // Bottom clean pagination bar (pure black, larger)
+    // Bottom clean pagination bar (plus live background download banner / long-press hint)
     canvas.draw_hline(0, H - 108, W, 120);
+    auto dl_sum = download_mgr_.active_summary();
+    std::string footer_hint;
+    if (!dl_toast_.empty()) {
+        footer_hint = dl_toast_;
+    } else if (dl_sum.active) {
+        footer_hint = "后台下载：《" + dl_sum.title + "》";
+        if (dl_sum.total > 0) {
+            footer_hint += " " + std::to_string(dl_sum.done) + "/" + std::to_string(dl_sum.total);
+        } else {
+            footer_hint += " 获取目录中...";
+        }
+        if (dl_sum.queued_count > 0) {
+            footer_hint += " (+" + std::to_string(dl_sum.queued_count) + "本排队)";
+        }
+    } else {
+        footer_hint = "提示：长按书籍封面可看简介与离线下载";
+    }
+    int fhw = font_.measure_width(footer_hint, 22);
+    font_.draw_text_clipped(canvas, std::max(40, (W - fhw) / 2), H - 76, W - 80, footer_hint, 22,
+                            (dl_sum.active || !dl_toast_.empty()) ? 0 : 100);
+
     int pages_cnt = total_pages();
     std::string pinfo = "第 " + std::to_string(page_ + 1) + " / " + std::to_string(pages_cnt) + " 页";
     int pw = font_.measure_width(pinfo, 28);
-    font_.draw_text(canvas, (W - pw) / 2, H - 42, pinfo, 28, 0);
+    font_.draw_text(canvas, (W - pw) / 2, H - 30, pinfo, 28, 0);
 
     if (page_ > 0) {
-        font_.draw_text(canvas, 56, H - 42, "‹ 上一页", 28, 0);
+        font_.draw_text(canvas, 56, H - 30, "‹ 上一页", 28, 0);
     }
     if (page_ + 1 < pages_cnt) {
         int nw = font_.measure_width("下一页 ›", 28);
-        font_.draw_text(canvas, W - 56 - nw, H - 42, "下一页 ›", 28, 0);
+        font_.draw_text(canvas, W - 56 - nw, H - 30, "下一页 ›", 28, 0);
     }
 
-    // Use GC16 full refresh for cover pages so 16-level grayscale cover art looks crisp
-    display.present(canvas.data(), RefreshMode::FullFlash);
+    // Use QualityPartial for background download progress ticks so covers don't flash black!
+    bool do_partial = partial_refresh_next_ && !full_refresh;
+    partial_refresh_next_ = false;
+    display.present(canvas.data(), do_partial ? RefreshMode::QualityPartial : RefreshMode::FullFlash);
 }
 
 } // namespace wr

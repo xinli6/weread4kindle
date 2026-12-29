@@ -33,13 +33,14 @@ int App::run() {
 
     auth_ = std::make_unique<AuthService>(http_, cfg_);
     api_ = std::make_unique<WeReadApi>(http_, cfg_);
+    download_mgr_ = std::make_unique<DownloadManager>(*api_);
     sync_ = std::make_unique<SyncService>(http_, cfg_);
 
     login_view_ = std::make_unique<LoginView>(*auth_, font_);
-    shelf_view_ = std::make_unique<ShelfView>(*api_, font_);
+    shelf_view_ = std::make_unique<ShelfView>(*api_, *download_mgr_, font_);
     search_view_ = std::make_unique<SearchView>(*api_, font_, pinyin_);
     profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_, cfg_);
-    reader_view_ = std::make_unique<ReaderView>(*api_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
+    reader_view_ = std::make_unique<ReaderView>(*api_, *download_mgr_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
 
     // Restore session or enter QR login (prefer cached shelf for instant startup!)
     if (auth_->restore_session()) {
@@ -75,6 +76,15 @@ int App::run() {
             continue;
         }
 
+#ifdef TARGET_KINDLE
+        // Keep Kindle awake while background offline downloads are actively running
+        if (download_mgr_ && download_mgr_->has_pending_work() && (now - last_dl_keepalive_ >= 30)) {
+            last_dl_keepalive_ = now;
+            int rc = std::system("lipc-set-prop com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1");
+            (void)rc;
+        }
+#endif
+
         if (screen_ == Screen::Login) {
             auto r = login_view_->handle_event(ev);
             if (r == LoginResult::Ongoing) r = login_view_->tick(now);
@@ -90,6 +100,7 @@ int App::run() {
         } else if (screen_ == Screen::Shelf) {
             BookItem chosen;
             auto act = shelf_view_->handle_event(ev, chosen);
+            shelf_view_->tick(now);
             if (act == ShelfAction::Quit) {
                 running_ = false;
             } else if (act == ShelfAction::NeedLogin) {
@@ -190,6 +201,7 @@ int App::run() {
                     }
                 }
             } else if (act == ProfileAction::Logout) {
+                if (download_mgr_) download_mgr_->cancel_all();
                 auth_->logout();
                 api_->clear_runtime_cache();
                 shelf_view_->clear_state();
@@ -217,6 +229,9 @@ int App::run() {
 
     if (screen_ == Screen::Reader) {
         reader_view_->close_book();
+    }
+    if (download_mgr_) {
+        download_mgr_->stop();
     }
     input_->shutdown();
     display_->shutdown();

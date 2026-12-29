@@ -10,16 +10,14 @@
 
 namespace wr {
 
-ReaderView::ReaderView(WeReadApi& api, SyncService& sync, FontEngine& font, PinyinEngine& pinyin,
-                       AppConfig& cfg, Display& display, Input& input)
-    : api_(api), sync_(sync), font_(font), pinyin_(pinyin), cfg_(cfg), display_(display), input_(input) {}
+ReaderView::ReaderView(WeReadApi& api, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
+                       PinyinEngine& pinyin, AppConfig& cfg, Display& display, Input& input)
+    : api_(api), download_mgr_(download_mgr), sync_(sync), font_(font), pinyin_(pinyin),
+      cfg_(cfg), display_(display), input_(input) {}
 
-ReaderView::~ReaderView() {
-    stop_background_download();
-}
+ReaderView::~ReaderView() = default;
 
 bool ReaderView::open_book(const BookItem& book) {
-    stop_background_download();
     book_ = book;
     chapters_.clear();
     pages_.clear();
@@ -59,6 +57,7 @@ bool ReaderView::open_book(const BookItem& book) {
     pending_font_download_idx_ = -1;
     turns_since_full_ = 0;
     last_rendered_dl_done_ = -1;
+    last_rendered_dl_book_.clear();
     footer_dirty_ = false;
     error_msg_.clear();
     toast_msg_.clear();
@@ -157,7 +156,7 @@ bool ReaderView::open_book(const BookItem& book) {
 }
 
 void ReaderView::close_book() {
-    stop_background_download();
+    // Do NOT stop background downloads! DownloadManager continues downloading after returning to Shelf.
     sync_.sync_now(static_cast<int64_t>(std::time(nullptr)));
 }
 
@@ -277,45 +276,28 @@ std::string ReaderView::current_font_display_name() const {
 }
 
 void ReaderView::start_background_download(bool force_refresh) {
-    if (dl_active_.load()) {
-        // Tapping again while downloading cancels cleanly
-        dl_cancel_.store(true);
+    auto st = download_mgr_.status_for(book_.book_id);
+    if (st.state == BookDownloadStatus::State::Downloading ||
+        st.state == BookDownloadStatus::State::Queued) {
+        download_mgr_.cancel_book(book_.book_id);
         toast_msg_ = "正在取消下载...";
         panel_ = PanelMode::None;
         dirty_ = true;
         return;
     }
-    if (dl_thread_.joinable()) dl_thread_.join();
     if (chapters_.empty()) return;
 
-    dl_cancel_.store(false);
-    dl_done_.store(0);
-    dl_total_.store(static_cast<int>(chapters_.size()));
-    dl_active_.store(true);
-    last_rendered_dl_done_ = 0;
-
-    // Close menu immediately so user keeps reading while downloading in background!
+    if (download_mgr_.enqueue(book_, chapters_, force_refresh)) {
+        auto sum = download_mgr_.active_summary();
+        if (sum.active && sum.book_id != book_.book_id) {
+            toast_msg_ = "已加入后台下载队列";
+        } else {
+            toast_msg_ = "开始后台离线下载";
+        }
+    }
+    // Close menu immediately so user keeps reading (or returns to Shelf) while downloading!
     panel_ = PanelMode::None;
     dirty_ = true;
-
-    BookItem book_copy = book_;
-    std::vector<ChapterInfo> chs_copy = chapters_;
-    dl_thread_ = std::thread([this, book_copy, chs_copy, force_refresh]() {
-        api_.download_full_book(book_copy, chs_copy, [this](int done, int total, const std::string&) {
-            dl_done_.store(done);
-            dl_total_.store(total);
-            return !dl_cancel_.load();
-        }, force_refresh);
-        dl_active_.store(false);
-    });
-}
-
-void ReaderView::stop_background_download() {
-    dl_cancel_.store(true);
-    if (dl_thread_.joinable()) {
-        dl_thread_.join();
-    }
-    dl_active_.store(false);
 }
 
 void ReaderView::run_font_download(Canvas& canvas, int font_idx) {
@@ -379,16 +361,24 @@ void ReaderView::run_font_download(Canvas& canvas, int font_idx) {
 
 void ReaderView::tick(int64_t now_sec) {
     sync_.tick(now_sec);
-    if (dl_active_.load()) {
-        int cur = dl_done_.load();
-        if (cur != last_rendered_dl_done_) {
-            last_rendered_dl_done_ = cur;
+    std::string done_bid, notice_msg;
+    if (download_mgr_.pop_notice(done_bid, notice_msg)) {
+        toast_msg_ = notice_msg;
+        last_rendered_dl_done_ = -1;
+        last_rendered_dl_book_.clear();
+        footer_dirty_ = true;
+        return;
+    }
+    auto sum = download_mgr_.active_summary();
+    if (sum.active) {
+        if (sum.done != last_rendered_dl_done_ || sum.book_id != last_rendered_dl_book_) {
+            last_rendered_dl_done_ = sum.done;
+            last_rendered_dl_book_ = sum.book_id;
             footer_dirty_ = true;
         }
     } else if (last_rendered_dl_done_ >= 0) {
         last_rendered_dl_done_ = -1;
-        if (dl_thread_.joinable()) dl_thread_.join();
-        toast_msg_ = dl_cancel_.load() ? "已取消下载" : "全本离线完成";
+        last_rendered_dl_book_.clear();
         footer_dirty_ = true;
     }
 }
@@ -896,8 +886,8 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     open_book_detail();
                     return ReaderAction::None;
                 } else if (ev.x >= x_clear - 6 && ev.x < x_dl - 6) {
-                    // [清缓存]: clear ONLY current book's cache and reload current chapter
-                    stop_background_download();
+                    // [清缓存]: cancel download for THIS book if active, clear cache, reload chapter
+                    download_mgr_.cancel_book(book_.book_id);
                     panel_ = PanelMode::None;
                     api_.clear_book_cache(book_.book_id);
                     if (load_chapter(cur_chapter_pos_, false, 0, true)) {
@@ -906,10 +896,15 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     turns_since_full_ = cfg_.full_refresh_every;
                     dirty_ = true;
                 } else if (ev.x >= x_dl - 6 && ev.x < x_sync - 6) {
-                    int cached_cnt = api_.count_cached_chapters(book_.book_id, chapters_);
-                    bool already_offline = (cached_cnt >= static_cast<int>(chapters_.size()) && !chapters_.empty());
-                    if (!already_offline) {
+                    auto dl_st = download_mgr_.status_for(book_.book_id);
+                    if (dl_st.state != BookDownloadStatus::State::Idle) {
+                        start_background_download(false); // toggles cancel
+                    } else if (!api_.is_book_offline(book_.book_id)) {
                         start_background_download(false);
+                    } else {
+                        toast_msg_ = "本书已完整离线";
+                        panel_ = PanelMode::None;
+                        dirty_ = true;
                     }
                 } else if (ev.x >= x_sync - 6) {
                     update_sync_position();
@@ -1395,10 +1390,18 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         canvas.fill_rect(footer_rect.x, footer_rect.y, footer_rect.w, footer_rect.h, 255);
 
         std::string status_part;
-        if (dl_active_.load()) {
-            status_part = "后台下载 " + std::to_string(dl_done_.load()) + "/" + std::to_string(dl_total_.load());
+        auto st_cur = download_mgr_.status_for(book_.book_id);
+        auto sum = download_mgr_.active_summary();
+        if (st_cur.state == BookDownloadStatus::State::Downloading) {
+            status_part = "后台下载 " + std::to_string(st_cur.done) + "/" + std::to_string(st_cur.total);
+        } else if (st_cur.state == BookDownloadStatus::State::Queued) {
+            status_part = "排队离线中";
+        } else if (!toast_msg_.empty()) {
+            status_part = toast_msg_;
+        } else if (sum.active) {
+            status_part = "后台下载 " + std::to_string(sum.done) + "/" + std::to_string(sum.total);
         } else {
-            status_part = !toast_msg_.empty() ? toast_msg_ : sync_.last_sync_status();
+            status_part = sync_.last_sync_status();
         }
         std::string left_info = std::to_string(cur_page_ + 1) + "/" + std::to_string(std::max<size_t>(1, pages_.size())) +
                                 "  " + status_part +
@@ -1541,10 +1544,18 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
 
     // Subtle footer (shows background download progress cleanly without any popup)
     std::string status_part;
-    if (dl_active_.load()) {
-        status_part = "后台下载 " + std::to_string(dl_done_.load()) + "/" + std::to_string(dl_total_.load());
+    auto st_cur = download_mgr_.status_for(book_.book_id);
+    auto sum = download_mgr_.active_summary();
+    if (st_cur.state == BookDownloadStatus::State::Downloading) {
+        status_part = "后台下载 " + std::to_string(st_cur.done) + "/" + std::to_string(st_cur.total);
+    } else if (st_cur.state == BookDownloadStatus::State::Queued) {
+        status_part = "排队离线中";
+    } else if (!toast_msg_.empty()) {
+        status_part = toast_msg_;
+    } else if (sum.active) {
+        status_part = "后台下载 " + std::to_string(sum.done) + "/" + std::to_string(sum.total);
     } else {
-        status_part = !toast_msg_.empty() ? toast_msg_ : sync_.last_sync_status();
+        status_part = sync_.last_sync_status();
     }
     std::string left_info = std::to_string(cur_page_ + 1) + "/" + std::to_string(std::max<size_t>(1, pages_.size())) +
                             "  " + status_part +
@@ -1628,11 +1639,13 @@ void ReaderView::render_top_bar(Canvas& canvas) {
 
     draw_btn(x_clear, 112, "清缓存");
 
-    int cached_cnt = api_.count_cached_chapters(book_.book_id, chapters_);
+    auto dl_st = download_mgr_.status_for(book_.book_id);
     std::string dl_txt;
-    if (dl_active_.load()) {
-        dl_txt = "下载 " + std::to_string(dl_done_.load()) + "/" + std::to_string(dl_total_.load());
-    } else if (cached_cnt >= static_cast<int>(chapters_.size()) && !chapters_.empty()) {
+    if (dl_st.state == BookDownloadStatus::State::Downloading) {
+        dl_txt = "下载 " + std::to_string(dl_st.done) + "/" + std::to_string(dl_st.total);
+    } else if (dl_st.state == BookDownloadStatus::State::Queued) {
+        dl_txt = "排队中";
+    } else if (api_.is_book_offline(book_.book_id)) {
         dl_txt = "已离线";
     } else {
         dl_txt = "下载整本";

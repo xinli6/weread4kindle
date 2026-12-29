@@ -29,6 +29,7 @@ CORE_SRCS := \
 	src/weread/http_client.cpp \
 	src/weread/auth.cpp \
 	src/weread/api.cpp \
+	src/weread/download_manager.cpp \
 	src/weread/sync.cpp \
 	src/ui/app.cpp \
 	src/ui/login_view.cpp \

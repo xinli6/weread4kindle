@@ -12,6 +12,7 @@
 #include "ui/shelf_view.hpp"
 #include "weread/api.hpp"
 #include "weread/auth.hpp"
+#include "weread/download_manager.hpp"
 #include "weread/http_client.hpp"
 #include "weread/sync.hpp"
 #include <memory>
@@ -36,6 +37,7 @@ private:
     HttpClient http_;
     std::unique_ptr<AuthService> auth_;
     std::unique_ptr<WeReadApi> api_;
+    std::unique_ptr<DownloadManager> download_mgr_;
     std::unique_ptr<SyncService> sync_;
 
     std::unique_ptr<LoginView> login_view_;
@@ -48,6 +50,7 @@ private:
     bool running_ = true;
     bool locked_ = false;
     int saved_frontlight_ = -1;
+    int64_t last_dl_keepalive_ = 0;
     BookItem last_read_book_;
 
     void enter_lock_screen();

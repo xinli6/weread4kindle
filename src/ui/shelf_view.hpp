@@ -5,6 +5,7 @@
 #include "render/font_engine.hpp"
 #include "render/image.hpp"
 #include "weread/api.hpp"
+#include "weread/download_manager.hpp"
 #include <map>
 #include <string>
 #include <vector>
@@ -22,10 +23,11 @@ enum class ShelfAction {
 
 class ShelfView {
 public:
-    ShelfView(WeReadApi& api, FontEngine& font);
+    ShelfView(WeReadApi& api, DownloadManager& download_mgr, FontEngine& font);
 
     void enter(bool prefer_cache = false);
     void resume(); // Instant return from Reader without blocking network reload
+    void tick(int64_t now_sec);
     void bump_book_to_top(const std::string& book_id); // Move just-read book to slot #1 & page 0
     void clear_state();
     void clear_cover_cache() { cover_cache_.clear(); dirty_ = true; }
@@ -40,6 +42,7 @@ private:
     void render_book_detail(Canvas& canvas, Display& display, bool full_refresh);
 
     WeReadApi& api_;
+    DownloadManager& download_mgr_;
     FontEngine& font_;
     std::vector<BookItem> books_;
     std::map<std::string, GrayImage> cover_cache_;
@@ -51,12 +54,23 @@ private:
     int items_per_page() const { return cols_ * rows_; }
     std::string status_msg_;
     bool dirty_ = true;
+    bool partial_refresh_next_ = false;
+
+    // Live background download status tracking on Shelf
+    int last_dl_done_ = -1;
+    int last_dl_queued_ = -1;
+    int64_t last_dl_render_time_ = 0;
+    std::string last_dl_book_;
+    std::string dl_toast_;
+    int64_t dl_toast_until_ = 0;
 
     // Long-press Book Detail / Synopsis overlay
     bool detail_open_ = false;
     bool detail_show_toc_ = false;
     BookItem detail_shelf_book_;
     BookDetailInfo detail_info_;
+    GrayImage detail_cover_cache_;
+    std::string detail_cover_book_id_;
     std::vector<std::string> detail_intro_lines_;
     std::vector<ChapterInfo> detail_chapters_;
     int detail_intro_page_ = 0;
