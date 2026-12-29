@@ -86,6 +86,21 @@ private:
     void sort_book_notes();
     void jump_to_note(const BookNoteItem& note);
 
+    // Local per-book bookmarks (offline instant save & reflow-safe char_offset jump)
+    struct BookmarkItem {
+        int chapter_uid = 0;
+        int char_offset = 0;
+        std::string chapter_title;
+        std::string snippet;
+        int64_t created_at = 0;
+    };
+    std::string bookmarks_file_path() const;
+    void load_bookmarks();
+    void save_bookmarks() const;
+    int find_current_page_bookmark_idx() const;
+    void toggle_current_bookmark();
+    void jump_to_bookmark(const BookmarkItem& bm);
+
     // Native-grade text selection & highlighting helpers
     struct PageCharBox {
         int line_idx = 0;
@@ -148,13 +163,16 @@ private:
     bool toc_top_only_ = false;
     std::set<int> toc_collapsed_groups_;
 
-    // My Book Notes (highlights + thoughts) inside TOC overlay
-    bool toc_show_notes_ = false;
+    // My Book Notes & Bookmarks inside TOC overlay
+    enum class TocTab { Chapters, Bookmarks, Notes };
+    TocTab toc_tab_ = TocTab::Chapters;
     bool notes_sort_by_time_ = false;
     std::vector<BookNoteItem> notes_;
     bool notes_loaded_ = false;
     int notes_page_ = 0;
     std::string notes_status_;
+    std::vector<BookmarkItem> bookmarks_;
+    int bookmarks_page_ = 0;
 
     // In-book full-text instant search state
     std::string bs_query_;

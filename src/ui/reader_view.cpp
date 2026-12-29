@@ -1,4 +1,5 @@
 #include "ui/reader_view.hpp"
+#include "core/json.hpp"
 #include "core/log.hpp"
 #include "render/image.hpp"
 #include <algorithm>
@@ -7,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
 
 namespace wr {
 
@@ -27,11 +31,14 @@ bool ReaderView::open_book(const BookItem& book) {
     panel_ = PanelMode::None;
     toc_top_only_ = false;
     toc_collapsed_groups_.clear();
-    toc_show_notes_ = false;
+    toc_tab_ = TocTab::Chapters;
     notes_.clear();
     notes_loaded_ = false;
     notes_page_ = 0;
     notes_status_.clear();
+    bookmarks_.clear();
+    bookmarks_page_ = 0;
+    load_bookmarks();
     bs_query_.clear();
     bs_raw_pinyin_.clear();
     bs_seg_pinyin_.clear();
@@ -185,9 +192,24 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
             auto& blk = cur_blocks_[i];
             if (blk.kind == ContentBlock::Kind::Image && !blk.image_url.empty()) {
                 std::string img_path = api_.cached_image_path(book_.book_id, blk.image_url);
+                // Detect publisher front-cover placeholders (e.g. device_phone_frontcover.jpg -> 404 on CDN)
+                std::string low_url = blk.image_url;
+                for (char& c : low_url) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                bool is_cover_placeholder = (low_url.find("frontcover") != std::string::npos) ||
+                                            (cur_chapter_pos_ == 0 && (ch.title == "封面" || ch.title == "Cover"));
                 // For leading decorative/spacer images before any body text, fetch once if online to inspect
-                if (img_path.empty() && !seen_body_text && i < 3) {
+                if (img_path.empty() && ((!seen_body_text && i < 3) || is_cover_placeholder)) {
                     api_.fetch_image(book_.book_id, blk.image_url, img_path);
+                }
+                // Fallback to book's HD cover art when chapter cover placeholder 404s on WeRead CDN
+                if (img_path.empty() && is_cover_placeholder && !book_.cover_url.empty()) {
+                    if (!api_.fetch_cover(book_.book_id, book_.cover_url, img_path, true)) {
+                        img_path = api_.cached_cover_path(book_.book_id, true);
+                    }
+                    if (!img_path.empty()) {
+                        blk.image_url = "__book_cover__";
+                        log_info("ReaderView", "Substituted HD book cover for missing cover placeholder");
+                    }
                 }
                 if (!img_path.empty()) {
                     if (is_transparent_spacer_image(img_path)) {
@@ -627,23 +649,30 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         const int H = display_.height();
         int toc_per_page = std::max(8, (H - 232) / 120);
         int notes_per_page = std::max(4, (H - 232) / 200);
+        int bm_per_page = std::max(5, (H - 232) / 168);
         auto visible = build_visible_toc();
         int max_toc_pages = std::max(1, static_cast<int>((visible.size() + toc_per_page - 1) / toc_per_page));
         int max_notes_pages = std::max(1, static_cast<int>((notes_.size() + notes_per_page - 1) / notes_per_page));
+        int max_bm_pages = std::max(1, static_cast<int>((bookmarks_.size() + bm_per_page - 1) / bm_per_page));
         if (toc_page_ >= max_toc_pages) toc_page_ = max_toc_pages - 1;
         if (notes_page_ >= max_notes_pages) notes_page_ = max_notes_pages - 1;
+        if (bookmarks_page_ >= max_bm_pages) bookmarks_page_ = max_bm_pages - 1;
 
         if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
-            if (toc_show_notes_) {
+            if (toc_tab_ == TocTab::Notes) {
                 if (notes_page_ + 1 < max_notes_pages) { ++notes_page_; dirty_ = true; }
+            } else if (toc_tab_ == TocTab::Bookmarks) {
+                if (bookmarks_page_ + 1 < max_bm_pages) { ++bookmarks_page_; dirty_ = true; }
             } else {
                 if (toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
             }
             return ReaderAction::None;
         }
         if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
-            if (toc_show_notes_) {
+            if (toc_tab_ == TocTab::Notes) {
                 if (notes_page_ > 0) { --notes_page_; dirty_ = true; }
+            } else if (toc_tab_ == TocTab::Bookmarks) {
+                if (bookmarks_page_ > 0) { --bookmarks_page_; dirty_ = true; }
             } else {
                 if (toc_page_ > 0) { --toc_page_; dirty_ = true; }
             }
@@ -655,21 +684,23 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return ReaderAction::None;
         }
         if (ev.type == EventType::Tap) {
-            // Top bar (y < 114): [目录] [笔记]  ...  [只看一级/刷新] [当前章] [关闭]
+            // Top bar (y < 114): [目录] [书签] [笔记]  ...  [操作] [操作] [关闭]
             if (ev.y < 114) {
                 int x_close = W - 36 - 96;
                 int x_cur   = x_close - 14 - 124;
                 int x_mode  = x_cur - 14 - 156;
-                if (ev.x < 168) {
-                    if (toc_show_notes_) { toc_show_notes_ = false; dirty_ = true; }
-                } else if (ev.x >= 168 && ev.x < 330) {
-                    toc_show_notes_ = true;
+                if (ev.x < 146) {
+                    if (toc_tab_ != TocTab::Chapters) { toc_tab_ = TocTab::Chapters; dirty_ = true; }
+                } else if (ev.x >= 146 && ev.x < 306) {
+                    if (toc_tab_ != TocTab::Bookmarks) { toc_tab_ = TocTab::Bookmarks; dirty_ = true; }
+                } else if (ev.x >= 306 && ev.x < 476) {
+                    toc_tab_ = TocTab::Notes;
                     if (!notes_loaded_) load_book_notes(false);
                     dirty_ = true;
                 } else if (ev.x >= x_close - 10) {
                     panel_ = PanelMode::None;
                     dirty_ = true;
-                } else if (toc_show_notes_) {
+                } else if (toc_tab_ == TocTab::Notes) {
                     if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
                         load_book_notes(true);
                         dirty_ = true;
@@ -677,6 +708,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                         notes_sort_by_time_ = !notes_sort_by_time_;
                         sort_book_notes();
                         notes_page_ = 0;
+                        dirty_ = true;
+                    }
+                } else if (toc_tab_ == TocTab::Bookmarks) {
+                    if (ev.x >= x_cur - 8 && ev.x < x_close - 10) {
+                        toggle_current_bookmark();
+                        bookmarks_page_ = 0;
                         dirty_ = true;
                     }
                 } else {
@@ -693,21 +730,40 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 return ReaderAction::None;
             }
             if (ev.y > H - 114) {
-                if (toc_show_notes_) {
+                if (toc_tab_ == TocTab::Notes) {
                     if (ev.x < W / 3 && notes_page_ > 0) { --notes_page_; dirty_ = true; }
                     else if (ev.x > (W * 2) / 3 && notes_page_ + 1 < max_notes_pages) { ++notes_page_; dirty_ = true; }
+                } else if (toc_tab_ == TocTab::Bookmarks) {
+                    if (ev.x < W / 3 && bookmarks_page_ > 0) { --bookmarks_page_; dirty_ = true; }
+                    else if (ev.x > (W * 2) / 3 && bookmarks_page_ + 1 < max_bm_pages) { ++bookmarks_page_; dirty_ = true; }
                 } else {
                     if (ev.x < W / 3 && toc_page_ > 0) { --toc_page_; dirty_ = true; }
                     else if (ev.x > (W * 2) / 3 && toc_page_ + 1 < max_toc_pages) { ++toc_page_; dirty_ = true; }
                 }
                 return ReaderAction::None;
             }
-            if (toc_show_notes_) {
+            if (toc_tab_ == TocTab::Notes) {
                 int row = (ev.y - 122) / 200;
                 if (row >= 0 && row < notes_per_page) {
                     size_t idx = static_cast<size_t>(notes_page_ * notes_per_page + row);
                     if (idx < notes_.size()) {
                         jump_to_note(notes_[idx]);
+                    }
+                }
+                return ReaderAction::None;
+            }
+            if (toc_tab_ == TocTab::Bookmarks) {
+                int row = (ev.y - 122) / 168;
+                if (row >= 0 && row < bm_per_page) {
+                    size_t idx = static_cast<size_t>(bookmarks_page_ * bm_per_page + row);
+                    if (idx < bookmarks_.size()) {
+                        if (ev.x >= W - 156) {
+                            bookmarks_.erase(bookmarks_.begin() + static_cast<ptrdiff_t>(idx));
+                            save_bookmarks();
+                            dirty_ = true;
+                        } else {
+                            jump_to_bookmark(bookmarks_[idx]);
+                        }
                     }
                 }
                 return ReaderAction::None;
@@ -878,13 +934,18 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         if (ev.type == EventType::Tap) {
             if (ev.y < 110) {
                 if (ev.x < 180) { close_book(); return ReaderAction::BackToShelf; }
-                int x_sync  = W - 28 - 96;
-                int x_dl    = x_sync - 12 - 136;
-                int x_clear = x_dl - 12 - 112;
-                if (ev.x >= 180 && ev.x < x_clear - 6) {
+                int x_sync  = W - 24 - 84;
+                int x_dl    = x_sync - 10 - 128;
+                int x_clear = x_dl - 10 - 102;
+                int x_bm    = x_clear - 10 - 88;
+                if (ev.x >= 180 && ev.x < x_bm - 6) {
                     // Tapping book title in top bar opens Book Detail / Synopsis!
                     open_book_detail();
                     return ReaderAction::None;
+                } else if (ev.x >= x_bm - 6 && ev.x < x_clear - 6) {
+                    toggle_current_bookmark();
+                    panel_ = PanelMode::None;
+                    dirty_ = true;
                 } else if (ev.x >= x_clear - 6 && ev.x < x_dl - 6) {
                     // [清缓存]: cancel download for THIS book if active, clear cache, reload chapter
                     download_mgr_.cancel_book(book_.book_id);
@@ -1316,6 +1377,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 return ReaderAction::None;
             }
         }
+        // Kindle-native top-right corner quick-tap toggles bookmark on current page!
+        if (ev.x >= display_.width() - 150 && ev.y <= 120) {
+            toggle_current_bookmark();
+            dirty_ = true;
+            return ReaderAction::None;
+        }
         int third = display_.width() / 3;
         if (ev.x < third) go_prev = true;
         else if (ev.x > third * 2) go_next = true;
@@ -1499,11 +1566,22 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
-    // Crisp high-contrast header
+    // Crisp high-contrast header + Kindle-style bookmark ribbon in top-right corner when bookmarked
     std::string ch_title = (cur_chapter_pos_ < static_cast<int>(chapters_.size()))
         ? chapters_[static_cast<size_t>(cur_chapter_pos_)].title : "";
     font_.draw_text_clipped(canvas, cfg_.margin_x, 50, W - cfg_.margin_x * 2 - 260, ch_title, 24, 55);
     font_.draw_text_clipped(canvas, W - cfg_.margin_x - 240, 50, 240, book_.title, 24, 65);
+    if (find_current_page_bookmark_idx() >= 0) {
+        const int rx = W - 40, rw = 24, rh = 44;
+        for (int y = 0; y < rh; ++y) {
+            for (int x = 0; x < rw; ++x) {
+                // Classic V-notch at bottom of ribbon
+                int dx = std::abs(x - rw / 2);
+                if (y > rh - 13 && (rh - 1 - y) > dx) continue;
+                canvas.set_pixel(rx + x, y, 0);
+            }
+        }
+    }
 
     bool has_images = false;
     struct DrawnImg { int x; int y; GrayImage gi; };
@@ -1515,8 +1593,11 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         for (const auto& img : pg.images) {
             std::string img_path;
             GrayImage gi;
-            if (api_.fetch_image(book_.book_id, img.url, img_path) &&
-                load_eink_image(img_path, img.max_w, img.max_h, gi)) {
+            bool got_img = (img.url == "__book_cover__")
+                ? (api_.fetch_cover(book_.book_id, book_.cover_url, img_path, true) ||
+                   !(img_path = api_.cached_cover_path(book_.book_id, true)).empty())
+                : api_.fetch_image(book_.book_id, img.url, img_path);
+            if (got_img && load_eink_image(img_path, img.max_w, img.max_h, gi)) {
                 int draw_x = img.x + (img.max_w - gi.width) / 2;
                 int draw_y = img.y + (img.max_h - gi.height) / 2;
                 if (cfg_.dark_mode) {
@@ -1624,20 +1705,29 @@ void ReaderView::render_top_bar(Canvas& canvas) {
 
     font_.draw_text(canvas, 36, 70, "‹ 书架", 32, 0);
 
-    int x_sync  = W - 28 - 96;
-    int x_dl    = x_sync - 12 - 136;
-    int x_clear = x_dl - 12 - 112;
+    int x_sync  = W - 24 - 84;
+    int x_dl    = x_sync - 10 - 128;
+    int x_clear = x_dl - 10 - 102;
+    int x_bm    = x_clear - 10 - 88;
 
-    int title_max_w = std::max(180, x_clear - 196);
+    int title_max_w = std::max(140, x_bm - 190);
     font_.draw_text_clipped(canvas, 174, 70, title_max_w, book_.title, 30, 0);
 
-    auto draw_btn = [&](int x, int w, const std::string& lbl) {
-        canvas.stroke_rect(x, 28, w, 54, 2, 60);
-        int lw = font_.measure_width(lbl, 24);
-        font_.draw_text(canvas, x + (w - lw) / 2, 64, lbl, 24, 0);
+    auto draw_btn = [&](int x, int w, const std::string& lbl, bool filled = false) {
+        if (filled) {
+            canvas.fill_rect(x, 28, w, 54, 0);
+            int lw = font_.measure_width(lbl, 22);
+            font_.draw_text(canvas, x + (w - lw) / 2, 63, lbl, 22, 255);
+        } else {
+            canvas.stroke_rect(x, 28, w, 54, 2, 60);
+            int lw = font_.measure_width(lbl, 22);
+            font_.draw_text(canvas, x + (w - lw) / 2, 63, lbl, 22, 0);
+        }
     };
 
-    draw_btn(x_clear, 112, "清缓存");
+    bool has_bm = (find_current_page_bookmark_idx() >= 0);
+    draw_btn(x_bm,     88, has_bm ? "已藏" : "书签", has_bm);
+    draw_btn(x_clear, 102, "清缓存");
 
     auto dl_st = download_mgr_.status_for(book_.book_id);
     std::string dl_txt;
@@ -1650,8 +1740,8 @@ void ReaderView::render_top_bar(Canvas& canvas) {
     } else {
         dl_txt = "下载整本";
     }
-    draw_btn(x_dl,   136, dl_txt);
-    draw_btn(x_sync,  96, "同步");
+    draw_btn(x_dl,   128, dl_txt);
+    draw_btn(x_sync,  84, "同步");
 }
 
 void ReaderView::render_main_menu(Canvas& canvas) {
@@ -1900,12 +1990,20 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     bool has_hier = toc_has_hierarchy();
     auto visible = build_visible_toc();
 
-    // Top-left official tabs: [目录]  [笔记]
-    font_.draw_text(canvas, 48, 78, "目录", 40, toc_show_notes_ ? 120 : 0, !toc_show_notes_);
+    // Top-left 3 tabs: [目录]  [书签]  [笔记]
+    font_.draw_text(canvas, 40, 78, "目录", 36, toc_tab_ == TocTab::Chapters ? 0 : 120, toc_tab_ == TocTab::Chapters);
+    std::string bm_tab = bookmarks_.empty() ? "书签" : ("书签(" + std::to_string(bookmarks_.size()) + ")");
+    font_.draw_text(canvas, 152, 78, bm_tab, 36, toc_tab_ == TocTab::Bookmarks ? 0 : 120, toc_tab_ == TocTab::Bookmarks);
     std::string note_tab = notes_loaded_ ? ("笔记(" + std::to_string(notes_.size()) + ")") : "笔记";
-    font_.draw_text(canvas, 172, 78, note_tab, 40, toc_show_notes_ ? 0 : 120, toc_show_notes_);
-    if (!toc_show_notes_) canvas.fill_rect(48, 102, 82, 6, 0);
-    else canvas.fill_rect(172, 102, std::max(82, font_.measure_width(note_tab, 40)), 6, 0);
+    font_.draw_text(canvas, 312, 78, note_tab, 36, toc_tab_ == TocTab::Notes ? 0 : 120, toc_tab_ == TocTab::Notes);
+
+    if (toc_tab_ == TocTab::Chapters) {
+        canvas.fill_rect(40, 102, 74, 6, 0);
+    } else if (toc_tab_ == TocTab::Bookmarks) {
+        canvas.fill_rect(152, 102, std::max(74, font_.measure_width(bm_tab, 36)), 6, 0);
+    } else {
+        canvas.fill_rect(312, 102, std::max(74, font_.measure_width(note_tab, 36)), 6, 0);
+    }
 
     auto draw_hdr_btn = [&](int x, int w, const std::string& lbl, bool active = false) {
         if (active) {
@@ -1922,9 +2020,13 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     int x_close = W - 36 - 96;
     int x_cur   = x_close - 14 - 124;
     int x_mode  = x_cur - 14 - 156;
-    if (toc_show_notes_) {
+    if (toc_tab_ == TocTab::Notes) {
         draw_hdr_btn(x_mode, 156, notes_sort_by_time_ ? "按时间" : "按章节", notes_sort_by_time_);
         draw_hdr_btn(x_cur,  124, "刷新", false);
+        draw_hdr_btn(x_close, 96, "关闭", false);
+    } else if (toc_tab_ == TocTab::Bookmarks) {
+        bool has_cur_bm = (find_current_page_bookmark_idx() >= 0);
+        draw_hdr_btn(x_cur,  124, has_cur_bm ? "删本页" : "+本页", has_cur_bm);
         draw_hdr_btn(x_close, 96, "关闭", false);
     } else {
         if (has_hier) {
@@ -1935,7 +2037,56 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
     }
     canvas.fill_rect(0, 112, W, 3, 0);
 
-    if (toc_show_notes_) {
+    if (toc_tab_ == TocTab::Bookmarks) {
+        int bm_per_page = std::max(5, (H - 232) / 168);
+        int max_bp = std::max(1, static_cast<int>((bookmarks_.size() + bm_per_page - 1) / bm_per_page));
+        if (bookmarks_page_ >= max_bp) bookmarks_page_ = max_bp - 1;
+        if (bookmarks_.empty()) {
+            font_.draw_text(canvas, 56, 220, "本书暂无书签", 34, 60);
+            font_.draw_text(canvas, 56, 276, "提示：阅读时点击屏幕右上角，或点顶部「书签」按钮即可收藏当前页", 26, 110);
+        } else {
+            size_t start = static_cast<size_t>(bookmarks_page_ * bm_per_page);
+            size_t end = std::min(bookmarks_.size(), start + bm_per_page);
+            for (size_t bi = start; bi < end; ++bi) {
+                const auto& bm = bookmarks_[bi];
+                int row = static_cast<int>(bi - start);
+                int top = 122 + row * 168;
+
+                std::string hdr = bm.chapter_title.empty() ? "书签" : bm.chapter_title;
+                if (bm.created_at > 0) {
+                    std::time_t tt = static_cast<std::time_t>(bm.created_at);
+                    std::tm tmb{};
+                    localtime_r(&tt, &tmb);
+                    char dbuf[24];
+                    std::strftime(dbuf, sizeof(dbuf), "%m-%d %H:%M", &tmb);
+                    hdr += "  ·  " + std::string(dbuf);
+                }
+                font_.draw_text_clipped(canvas, 56, top + 48, W - 224, hdr, 28, 0, true);
+                if (!bm.snippet.empty()) {
+                    font_.draw_text_clipped(canvas, 56, top + 102, W - 224, bm.snippet, 26, 60);
+                }
+                // Right-side [删除] button
+                int dx = W - 136;
+                canvas.stroke_rect(dx, top + 48, 92, 52, 2, 100);
+                int dw = font_.measure_width("删除", 24);
+                font_.draw_text(canvas, dx + (92 - dw) / 2, top + 83, "删除", 24, 50);
+                canvas.draw_hline(56, top + 162, W - 112, 210);
+            }
+        }
+
+        canvas.draw_hline(0, H - 110, W, 140);
+        std::string pinfo = std::to_string(bookmarks_page_ + 1) + " / " + std::to_string(max_bp);
+        int pw = font_.measure_width(pinfo, 32);
+        font_.draw_text(canvas, (W - pw) / 2, H - 42, pinfo, 32, 0);
+        if (bookmarks_page_ > 0) font_.draw_text(canvas, 56, H - 42, "‹ 上一页", 32, 0);
+        if (bookmarks_page_ + 1 < max_bp) {
+            int nw = font_.measure_width("下一页 ›", 32);
+            font_.draw_text(canvas, W - 56 - nw, H - 42, "下一页 ›", 32, 0);
+        }
+        return;
+    }
+
+    if (toc_tab_ == TocTab::Notes) {
         int notes_per_page = std::max(4, (H - 232) / 200);
         int max_np = std::max(1, static_cast<int>((notes_.size() + notes_per_page - 1) / notes_per_page));
         if (notes_page_ >= max_np) notes_page_ = max_np - 1;
@@ -2134,7 +2285,11 @@ void ReaderView::render_image_viewer(Canvas& canvas) {
         int target_w = base_w * viewer_zoom_pct_ / 100;
         int target_h = base_h * viewer_zoom_pct_ / 100;
         GrayImage gi;
-        if (api_.fetch_image(book_.book_id, viewer_img_url_, img_path) &&
+        bool got_vimg = (viewer_img_url_ == "__book_cover__")
+            ? (api_.fetch_cover(book_.book_id, book_.cover_url, img_path, true) ||
+               !(img_path = api_.cached_cover_path(book_.book_id, true)).empty())
+            : api_.fetch_image(book_.book_id, viewer_img_url_, img_path);
+        if (got_vimg &&
             load_eink_image(img_path, target_w, target_h, gi, fit_mode,
                             viewer_rotation_, true, viewer_high_contrast_)) {
             viewer_cached_img_ = std::move(gi);
@@ -3458,6 +3613,141 @@ void ReaderView::render_book_search(Canvas& canvas) {
             font_.draw_text(canvas, W - 56 - nw, H - 42, "下一页 ›", 32, 0);
         }
     }
+}
+
+std::string ReaderView::bookmarks_file_path() const {
+    if (book_.book_id.empty()) return "";
+    return cfg_.cache_dir() + "/" + book_.book_id + "/bookmarks.json";
+}
+
+void ReaderView::load_bookmarks() {
+    bookmarks_.clear();
+    std::string p = bookmarks_file_path();
+    if (p.empty()) return;
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) return;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    Json j;
+    if (!Json::parse(ss.str(), j) || !j.is_array()) return;
+    for (const auto& item : j.as_array()) {
+        if (!item.is_object()) continue;
+        BookmarkItem bm;
+        bm.chapter_uid = item["chapter_uid"].as_int(0);
+        bm.char_offset = item["char_offset"].as_int(0);
+        bm.chapter_title = item["chapter_title"].as_string();
+        bm.snippet = item["snippet"].as_string();
+        bm.created_at = item["created_at"].as_int64(0);
+        if (bm.chapter_uid > 0) bookmarks_.push_back(std::move(bm));
+    }
+}
+
+void ReaderView::save_bookmarks() const {
+    std::string p = bookmarks_file_path();
+    if (p.empty()) return;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    std::string dir = cfg_.cache_dir() + "/" + book_.book_id;
+    mkdir(dir.c_str(), 0755);
+
+    Json arr = Json::array();
+    for (const auto& bm : bookmarks_) {
+        Json o = Json::object();
+        o["chapter_uid"] = bm.chapter_uid;
+        o["char_offset"] = bm.char_offset;
+        o["chapter_title"] = bm.chapter_title;
+        o["snippet"] = bm.snippet;
+        o["created_at"] = bm.created_at;
+        arr.push_back(std::move(o));
+    }
+    std::ofstream ofs(p);
+    if (ofs.is_open()) ofs << arr.dump(2) << "\n";
+}
+
+int ReaderView::find_current_page_bookmark_idx() const {
+    if (chapters_.empty() || cur_chapter_pos_ < 0 ||
+        cur_chapter_pos_ >= static_cast<int>(chapters_.size()) ||
+        pages_.empty() || cur_page_ < 0 || cur_page_ >= static_cast<int>(pages_.size())) {
+        return -1;
+    }
+    int uid = chapters_[static_cast<size_t>(cur_chapter_pos_)].chapter_uid;
+    const auto& pg = pages_[static_cast<size_t>(cur_page_)];
+    for (size_t i = 0; i < bookmarks_.size(); ++i) {
+        if (bookmarks_[i].chapter_uid != uid) continue;
+        int off = bookmarks_[i].char_offset;
+        int pg_start = static_cast<int>(pg.start_char_offset);
+        int pg_end   = static_cast<int>(pg.end_char_offset);
+        if (pg_end > pg_start) {
+            if (off >= pg_start && off < pg_end) {
+                return static_cast<int>(i);
+            }
+        } else if (off == pg_start) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void ReaderView::toggle_current_bookmark() {
+    if (chapters_.empty() || cur_chapter_pos_ < 0 ||
+        cur_chapter_pos_ >= static_cast<int>(chapters_.size()) ||
+        pages_.empty() || cur_page_ < 0 || cur_page_ >= static_cast<int>(pages_.size())) {
+        return;
+    }
+    int existing = find_current_page_bookmark_idx();
+    if (existing >= 0) {
+        bookmarks_.erase(bookmarks_.begin() + existing);
+        save_bookmarks();
+        toast_msg_ = "已取消书签";
+        return;
+    }
+
+    const auto& ch = chapters_[static_cast<size_t>(cur_chapter_pos_)];
+    const auto& pg = pages_[static_cast<size_t>(cur_page_)];
+    BookmarkItem bm;
+    bm.chapter_uid = ch.chapter_uid;
+    bm.char_offset = pg.start_char_offset;
+    bm.chapter_title = ch.title;
+    bm.created_at = static_cast<int64_t>(std::time(nullptr));
+
+    // Extract clean snippet from first non-empty lines on the page
+    std::string raw;
+    for (const auto& ln : pg.lines) {
+        for (char c : ln.text) {
+            if (c != '\x01' && c != '\x02') raw.push_back(c);
+        }
+        if (raw.size() >= 120) break;
+    }
+    if (raw.empty() && !pg.images.empty()) raw = "[插图页]";
+    bm.snippet = raw;
+
+    bookmarks_.insert(bookmarks_.begin(), std::move(bm));
+    save_bookmarks();
+    toast_msg_ = "已添加书签";
+}
+
+void ReaderView::jump_to_bookmark(const BookmarkItem& bm) {
+    int target_pos = -1;
+    for (int i = 0; i < static_cast<int>(chapters_.size()); ++i) {
+        if (chapters_[static_cast<size_t>(i)].chapter_uid == bm.chapter_uid) {
+            target_pos = i;
+            break;
+        }
+    }
+    if (target_pos < 0) return;
+
+    if (target_pos != cur_chapter_pos_ ||
+        (cur_page_ < static_cast<int>(pages_.size()) &&
+         (bm.char_offset < static_cast<int>(pages_[static_cast<size_t>(cur_page_)].start_char_offset) ||
+          bm.char_offset >= static_cast<int>(pages_[static_cast<size_t>(cur_page_)].end_char_offset)))) {
+        jump_back_chapter_ = cur_chapter_pos_;
+        jump_back_page_ = cur_page_;
+        has_jump_back_ = true;
+    }
+
+    panel_ = PanelMode::None;
+    load_chapter(target_pos, false, bm.char_offset);
+    update_sync_position();
+    dirty_ = true;
 }
 
 } // namespace wr

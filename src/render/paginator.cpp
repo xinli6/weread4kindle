@@ -125,8 +125,10 @@ std::string resolve_weread_image_url(const std::string& raw, const std::string& 
     if (raw.rfind("//", 0) == 0) return "https:" + raw;
     if (!book_id.empty()) {
         std::string rel = raw;
-        if (rel.rfind("../images/", 0) == 0) rel = rel.substr(10);
-        else if (rel.rfind("images/", 0) == 0) rel = rel.substr(7);
+        std::string low = rel;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low.rfind("../images/", 0) == 0) rel = rel.substr(10);
+        else if (low.rfind("images/", 0) == 0) rel = rel.substr(7);
         return "https://res.weread.qq.com/wrepub/web/" + book_id + "/" + rel;
     }
     return "";
