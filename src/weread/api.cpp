@@ -1065,6 +1065,12 @@ int WeReadApi::download_full_book(const BookItem& book, const std::vector<Chapte
                             std::string img_path;
                             fetch_image(book.book_id, blk.image_url, img_path);
                         }
+                        for (const auto& ref : blk.inline_images) {
+                            if (!ref.url.empty()) {
+                                std::string img_path;
+                                fetch_image(book.book_id, ref.url, img_path);
+                            }
+                        }
                     }
                     return true;
                 }

@@ -1323,6 +1323,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         if (!pages_.empty() && cur_page_ >= 0 && cur_page_ < static_cast<int>(pages_.size())) {
             const PageLayout& pg = pages_[static_cast<size_t>(cur_page_)];
             for (const auto& img : pg.images) {
+                if (img.is_inline) continue; // Don't open full-screen lightbox on tiny inline character glyphs
                 if (ev.x >= img.x - 16 && ev.x <= img.x + img.max_w + 16 &&
                     ev.y >= img.y - 16 && ev.y <= img.y + img.max_h + 16) {
                     viewer_img_urls_.clear();
@@ -1600,12 +1601,14 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
             if (got_img && load_eink_image(img_path, img.max_w, img.max_h, gi)) {
                 int draw_x = img.x + (img.max_w - gi.width) / 2;
                 int draw_y = img.y + (img.max_h - gi.height) / 2;
-                if (cfg_.dark_mode) {
+                if (cfg_.dark_mode && !img.is_inline) {
                     dark_preserve_imgs.push_back({draw_x, draw_y, std::move(gi)});
                 } else {
                     canvas.blit_gray(draw_x, draw_y, gi.width, gi.height, gi.pixels.data());
                 }
-                has_images = true;
+                if (!img.is_inline) has_images = true;
+            } else if (img.is_inline) {
+                canvas.stroke_rect(img.x + 2, img.y + 2, std::max(8, img.max_w - 4), std::max(8, img.max_h - 4), 1, 140);
             } else {
                 canvas.stroke_rect(img.x + 80, img.y + 10, img.max_w - 160, std::min(img.max_h - 20, 120), 1, 160);
                 std::string ph = "[插图未加载]";

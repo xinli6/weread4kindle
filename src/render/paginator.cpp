@@ -184,9 +184,29 @@ std::string strip_empty_style_markers(const std::string& s) {
     return has_visible ? out : "";
 }
 
+constexpr uint32_t kInlineImgMarker = 0x03;
+
+bool is_inline_glyph_img(const std::string& raw_tag, int orig_w, int orig_h) {
+    std::string cls = extract_attr(raw_tag, "class");
+    for (char& c : cls) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (cls.find("s-pic") != std::string::npos ||
+        cls.find("inline") != std::string::npos ||
+        cls.find("emoji") != std::string::npos ||
+        cls.find("icon") != std::string::npos ||
+        cls == "zi" || cls == "char" || cls.find("-zi") != std::string::npos ||
+        cls.find("zi-") != std::string::npos) {
+        return true;
+    }
+    if (orig_w > 0 && orig_w <= 150 && (orig_h <= 0 || orig_h <= 150)) {
+        return true;
+    }
+    return false;
+}
+
 std::vector<std::string> wrap_paragraph(const std::string& para, FontEngine& font,
                                         int font_size, int content_w, int first_line_indent,
-                                        bool initial_bold = false) {
+                                        bool initial_bold = false,
+                                        const std::vector<InlineImageRef>* inline_imgs = nullptr) {
     std::vector<std::string> lines;
     std::vector<uint32_t> cps;
     size_t pos = 0;
@@ -196,6 +216,7 @@ std::vector<std::string> wrap_paragraph(const std::string& para, FontEngine& fon
     }
 
     size_t i = 0;
+    size_t img_cursor = 0;
     bool first = true;
     bool cur_bold = initial_bold;
     while (i < cps.size()) {
@@ -205,29 +226,44 @@ std::vector<std::string> wrap_paragraph(const std::string& para, FontEngine& fon
         bool line_start_bold = cur_bold;
         size_t last_space = std::string::npos;
         bool last_space_bold = cur_bold;
+        size_t last_space_img = img_cursor;
 
         while (i < cps.size()) {
             if (cps[i] == kStyleBoldOn)  { cur_bold = true; ++i; continue; }
             if (cps[i] == kStyleBoldOff) { cur_bold = false; ++i; continue; }
 
-            int adv = font.get_glyph(cps[i], font_size, cur_bold).advance_x;
+            int adv = 0;
+            bool is_img = (cps[i] == kInlineImgMarker);
+            if (is_img) {
+                float ar = 1.0f;
+                if (inline_imgs && img_cursor < inline_imgs->size()) {
+                    ar = (*inline_imgs)[img_cursor].aspect_ratio;
+                }
+                adv = std::max(font_size / 2, static_cast<int>(std::round(font_size * ar)));
+            } else {
+                adv = font.get_glyph(cps[i], font_size, cur_bold).advance_x;
+            }
             if (cur_w + adv > max_w && i > start) {
-                if (is_no_start_punct(cps[i])) {
+                if (!is_img && is_no_start_punct(cps[i])) {
                     if (cur_w + adv <= max_w + font_size / 2) {
                         ++i;
                     } else if (i - start > 1) {
                         --i;
+                        if (cps[i] == kInlineImgMarker && img_cursor > 0) --img_cursor;
                     }
-                } else if (cps[i] < 128 && std::isalnum(static_cast<unsigned char>(cps[i])) &&
+                } else if (!is_img && cps[i] < 128 && std::isalnum(static_cast<unsigned char>(cps[i])) &&
                            last_space != std::string::npos && last_space > start) {
                     i = last_space + 1;
                     cur_bold = last_space_bold;
+                    img_cursor = last_space_img;
                 }
                 break;
             }
+            if (is_img) ++img_cursor;
             if (cps[i] == ' ') {
                 last_space = i;
                 last_space_bold = cur_bold;
+                last_space_img = img_cursor;
             }
             cur_w += adv;
             ++i;
@@ -252,6 +288,7 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
     bool in_heading = false;
     std::string tag;
     std::vector<std::string> bold_tag_stack;
+    std::vector<InlineImageRef> cur_inline_imgs;
 
     auto flush_para = [&]() {
         if (!bold_tag_stack.empty()) cur.push_back(static_cast<char>(kStyleBoldOff));
@@ -261,9 +298,11 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
             b.kind = ContentBlock::Kind::Paragraph;
             b.text = std::move(cleaned);
             b.is_heading = in_heading;
+            b.inline_images = std::move(cur_inline_imgs);
             blocks.push_back(std::move(b));
         }
         cur.clear();
+        cur_inline_imgs.clear();
         if (!bold_tag_stack.empty()) cur.push_back(static_cast<char>(kStyleBoldOn));
     };
 
@@ -294,15 +333,35 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
                         if (raw_src.empty()) raw_src = extract_attr(tag, "src");
                         std::string url = resolve_weread_image_url(decode_html_entities(raw_src), book_id);
                         if (!url.empty()) {
-                            flush_para();
-                            ContentBlock ib;
-                            ib.kind = ContentBlock::Kind::Image;
-                            ib.image_url = std::move(url);
                             std::string ow = extract_attr(tag, "orgwidth");
+                            if (ow.empty()) ow = extract_attr(tag, "data-w");
+                            if (ow.empty()) ow = extract_attr(tag, "data-w-new");
+                            if (ow.empty()) ow = extract_attr(tag, "width");
                             std::string oh = extract_attr(tag, "orgheight");
-                            if (!ow.empty()) ib.orig_w = std::atoi(ow.c_str());
-                            if (!oh.empty()) ib.orig_h = std::atoi(oh.c_str());
-                            blocks.push_back(std::move(ib));
+                            if (oh.empty()) oh = extract_attr(tag, "height");
+                            int w_px = !ow.empty() ? std::atoi(ow.c_str()) : 0;
+                            int h_px = !oh.empty() ? std::atoi(oh.c_str()) : 0;
+                            std::string ratio_s = extract_attr(tag, "data-ratio");
+                            float ratio = (!ratio_s.empty()) ? static_cast<float>(std::atof(ratio_s.c_str())) : 0.0f;
+                            if (h_px <= 0 && w_px > 0 && ratio > 0.05f) {
+                                h_px = static_cast<int>(std::round(w_px / ratio));
+                            }
+                            if (is_inline_glyph_img(tag, w_px, h_px)) {
+                                float ar = 1.0f;
+                                if (ratio > 0.2f && ratio < 4.0f) ar = ratio;
+                                else if (w_px > 0 && h_px > 0) ar = static_cast<float>(w_px) / static_cast<float>(h_px);
+                                ar = std::clamp(ar, 0.5f, 2.5f);
+                                cur.push_back(static_cast<char>(kInlineImgMarker));
+                                cur_inline_imgs.push_back({std::move(url), ar});
+                            } else {
+                                flush_para();
+                                ContentBlock ib;
+                                ib.kind = ContentBlock::Kind::Image;
+                                ib.image_url = std::move(url);
+                                ib.orig_w = w_px;
+                                ib.orig_h = h_px;
+                                blocks.push_back(std::move(ib));
+                            }
                         }
                     }
                 } else if (!skip_block) {
@@ -462,14 +521,57 @@ std::vector<PageLayout> Paginator::paginate_blocks(const std::string& chapter_ti
 
         if (blk.text.empty()) continue;
         int blk_indent = blk.is_heading ? 0 : indent;
-        auto lines = wrap_paragraph(blk.text, font, m.font_size, content_w, blk_indent, blk.is_heading);
+        auto lines = wrap_paragraph(blk.text, font, m.font_size, content_w, blk_indent,
+                                    blk.is_heading, blk.inline_images.empty() ? nullptr : &blk.inline_images);
+        size_t img_cursor = 0;
         for (size_t li = 0; li < lines.size(); ++li) {
             if (y + m.font_size > max_y && (!cur_page.lines.empty() || !cur_page.images.empty())) {
                 push_page();
             }
-            int x = m.margin_x + (li == 0 ? blk_indent : 0);
-            cur_page.lines.push_back({lines[li], x, y + m.font_size, m.font_size, blk.is_heading});
-            char_cursor += lines[li].size();
+            int base_x = m.margin_x + (li == 0 ? blk_indent : 0);
+            const std::string& ltxt = lines[li];
+            if (ltxt.find(static_cast<char>(kInlineImgMarker)) == std::string::npos) {
+                cur_page.lines.push_back({ltxt, base_x, y + m.font_size, m.font_size, blk.is_heading});
+            } else {
+                // Split line around inline glyph markers so text & rare-character images share the exact same baseline!
+                int cur_x = base_x;
+                bool cur_bold = blk.is_heading;
+                size_t seg_start = 0;
+                for (size_t k = 0; k <= ltxt.size(); ++k) {
+                    if (k == ltxt.size() || ltxt[k] == static_cast<char>(kInlineImgMarker)) {
+                        if (k > seg_start) {
+                            std::string seg = ltxt.substr(seg_start, k - seg_start);
+                            if (cur_bold && !blk.is_heading && (seg.empty() || seg[0] != static_cast<char>(kStyleBoldOn))) {
+                                seg.insert(seg.begin(), static_cast<char>(kStyleBoldOn));
+                            }
+                            // Track bold state through this segment for the next segment after the inline image
+                            for (char sc : seg) {
+                                if (sc == static_cast<char>(kStyleBoldOn)) cur_bold = true;
+                                else if (sc == static_cast<char>(kStyleBoldOff)) cur_bold = false;
+                            }
+                            cur_page.lines.push_back({seg, cur_x, y + m.font_size, m.font_size, blk.is_heading});
+                            cur_x += font.measure_width(seg, m.font_size, blk.is_heading);
+                        }
+                        if (k < ltxt.size()) {
+                            if (img_cursor < blk.inline_images.size()) {
+                                const auto& ref = blk.inline_images[img_cursor++];
+                                int iw = std::max(m.font_size / 2, static_cast<int>(std::round(m.font_size * ref.aspect_ratio)));
+                                LayoutImage li_img;
+                                li_img.url = ref.url;
+                                li_img.x = cur_x;
+                                li_img.y = y + 6;
+                                li_img.max_w = iw;
+                                li_img.max_h = m.font_size;
+                                li_img.is_inline = true;
+                                cur_page.images.push_back(std::move(li_img));
+                                cur_x += iw;
+                            }
+                            seg_start = k + 1;
+                        }
+                    }
+                }
+            }
+            char_cursor += ltxt.size();
             y += line_step;
         }
         y += m.paragraph_gap;

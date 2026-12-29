@@ -5,6 +5,11 @@
 
 namespace wr {
 
+struct InlineImageRef {
+    std::string url;
+    float aspect_ratio = 1.0f; // width / height
+};
+
 struct ContentBlock {
     enum class Kind { Paragraph, Image };
     Kind kind = Kind::Paragraph;
@@ -13,6 +18,7 @@ struct ContentBlock {
     int orig_w = 0;
     int orig_h = 0;
     bool is_heading = false;
+    std::vector<InlineImageRef> inline_images; // Indexed by '\x03' markers in text
 };
 
 struct LayoutLine {
@@ -29,6 +35,7 @@ struct LayoutImage {
     int y = 0;
     int max_w = 0;
     int max_h = 0;
+    bool is_inline = false;
 };
 
 struct PageLayout {
