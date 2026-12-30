@@ -1411,6 +1411,13 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     // ---- 6. Normal Reading Mode (with Native-Grade Long-Press & Drag Highlighting!) ----
     if (sel_active_) {
         if (ev.type == EventType::DragMove && sel_dragging_) {
+            if (!sel_has_moved_) {
+                if (std::abs(ev.x - sel_press_x_) > 24 || std::abs(ev.y - sel_press_y_) > 24) {
+                    sel_has_moved_ = true;
+                } else {
+                    return ReaderAction::None;
+                }
+            }
             int idx = hit_test_char(ev.x, ev.y);
             if (idx >= 0 && idx != sel_end_) {
                 sel_prev_end_ = sel_end_;
@@ -1420,9 +1427,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return ReaderAction::None;
         }
         if (ev.type == EventType::DragEnd && sel_dragging_) {
-            int idx = hit_test_char(ev.x, ev.y);
-            if (idx >= 0) sel_end_ = idx;
+            if (sel_has_moved_) {
+                int idx = hit_test_char(ev.x, ev.y);
+                if (idx >= 0) sel_end_ = idx;
+            }
             sel_dragging_ = false;
+            sel_has_moved_ = false;
             sel_menu_open_ = true;
             sel_fast_drag_dirty_ = false;
             dirty_ = true;
@@ -1544,6 +1554,9 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         if (idx >= 0) {
             sel_active_ = true;
             sel_dragging_ = true;
+            sel_has_moved_ = false;
+            sel_press_x_ = ev.x;
+            sel_press_y_ = ev.y;
             sel_menu_open_ = false;
             sel_anchor_ = idx;
             // Smart word selection: if user long-presses an English letter, auto-select the whole word!

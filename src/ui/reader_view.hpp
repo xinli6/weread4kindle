@@ -238,6 +238,9 @@ private:
     int page_chars_page_ = -1;
     bool sel_active_ = false;
     bool sel_dragging_ = false;
+    bool sel_has_moved_ = false;
+    int sel_press_x_ = 0;
+    int sel_press_y_ = 0;
     bool sel_menu_open_ = false;
     bool sel_fast_drag_dirty_ = false;
     int sel_anchor_ = -1;
