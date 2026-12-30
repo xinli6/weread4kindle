@@ -1,4 +1,5 @@
 #include "weread/dict_service.hpp"
+#include "weread/zh_conv_table.inc"
 #include "core/json.hpp"
 #include "core/log.hpp"
 #include <algorithm>
@@ -12,6 +13,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+
+#if __has_include("core/builtin_token.inc")
+#include "core/builtin_token.inc"
+#else
+static constexpr uint8_t kBuiltinGhTok[] = {0};
+static constexpr size_t kBuiltinGhTokLen = 0;
+#endif
 
 namespace wr {
 
@@ -173,6 +181,89 @@ bool is_ascii_word(const std::string& s) {
         if (c >= 0x80) return false;
     }
     return true;
+}
+
+uint32_t lookup_conv_cp(uint32_t cp, const ZhConvPair* tbl, size_t n) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (tbl[mid].src == cp) return tbl[mid].dst;
+        if (tbl[mid].src < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    return cp;
+}
+
+void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string convert_zh(const std::string& s, const ZhConvPair* tbl, size_t n) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        size_t adv = 1;
+        if (c < 0x80) {
+            cp = c; adv = 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            adv = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            adv = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            adv = 4;
+        }
+        append_utf8_cp(out, lookup_conv_cp(cp, tbl, n));
+        i += adv;
+    }
+    return out;
+}
+
+std::string zh_s2t(const std::string& s) {
+    return convert_zh(s, kS2TTable, sizeof(kS2TTable) / sizeof(kS2TTable[0]));
+}
+
+std::string zh_t2s(const std::string& s) {
+    return convert_zh(s, kT2STable, sizeof(kT2STable) / sizeof(kT2STable[0]));
+}
+
+std::map<std::string, std::string> build_dict_download_headers(const std::string& url, const AppConfig& cfg) {
+    std::map<std::string, std::string> hdrs;
+    if (url.rfind("https://api.github.com/", 0) == 0) {
+        hdrs["User-Agent"] = "weread4kindle";
+        hdrs["Accept"] = "application/octet-stream";
+        std::string tok = cfg.github_token;
+        if (tok.empty() && kBuiltinGhTokLen > 0) {
+            tok.resize(kBuiltinGhTokLen);
+            for (size_t i = 0; i < kBuiltinGhTokLen; ++i) {
+                tok[i] = static_cast<char>(kBuiltinGhTok[i] ^ static_cast<uint8_t>((0x5A + i * 13) & 0xFF));
+            }
+        }
+        if (!tok.empty()) hdrs["Authorization"] = "Bearer " + tok;
+    }
+    return hdrs;
 }
 
 uint16_t rd_le16(const uint8_t* p) {
@@ -462,17 +553,25 @@ bool extract_stardict_zip(const std::string& zip_path, const std::string& dest_d
 DictService::DictService(HttpClient& http, const AppConfig& cfg)
     : http_(http), cfg_(cfg) {}
 
-void DictService::reload_local_dicts() {
-    dicts_.clear();
-    scanned_ = true;
-    // Priority 1: app's own dictionary folder (works without KOReader!)
-    scan_dir(cfg_.data_dir + "/dict", 0);
-    // Priority 2: automatically share KOReader's dictionaries if installed on the same Kindle
-    scan_dir("/mnt/us/koreader/data/dict", 0);
-    log_info("DictService", "Loaded " + std::to_string(dicts_.size()) + " local StarDict dictionaries");
+DictService::~DictService() {
+    cancel_background_download();
 }
 
-void DictService::scan_dir(const std::string& dir_path, int depth) {
+void DictService::reload_local_dicts() {
+    std::vector<StarDictInfo> fresh;
+    // Priority 1: app's own dictionary folder (works without KOReader!)
+    scan_dir(cfg_.data_dir + "/dict", 0, fresh);
+    // Priority 2: automatically share KOReader's dictionaries if installed on the same Kindle
+    scan_dir("/mnt/us/koreader/data/dict", 0, fresh);
+    {
+        std::lock_guard<std::mutex> lk(dicts_mu_);
+        dicts_ = std::move(fresh);
+        scanned_ = true;
+    }
+    log_info("DictService", "Loaded " + std::to_string(local_dict_count()) + " local StarDict dictionaries");
+}
+
+void DictService::scan_dir(const std::string& dir_path, int depth, std::vector<StarDictInfo>& out) {
     if (depth > 3) return;
     DIR* dir = ::opendir(dir_path.c_str());
     if (!dir) return;
@@ -496,11 +595,11 @@ void DictService::scan_dir(const std::string& dir_path, int depth) {
 
     std::sort(ifos.begin(), ifos.end());
     std::sort(subdirs.begin(), subdirs.end());
-    for (const auto& f : ifos) load_ifo(f);
-    for (const auto& sub : subdirs) scan_dir(sub, depth + 1);
+    for (const auto& f : ifos) load_ifo(f, out);
+    for (const auto& sub : subdirs) scan_dir(sub, depth + 1, out);
 }
 
-bool DictService::load_ifo(const std::string& ifo_path) {
+bool DictService::load_ifo(const std::string& ifo_path, std::vector<StarDictInfo>& out) {
     std::ifstream ifs(ifo_path);
     if (!ifs.is_open()) return false;
     std::string first_line;
@@ -543,13 +642,13 @@ bool DictService::load_ifo(const std::string& ifo_path) {
     }
 
     // Avoid duplicate dictionary if user copied same dict into both directories
-    for (const auto& existing : dicts_) {
+    for (const auto& existing : out) {
         if (existing.bookname == info.bookname) return false;
     }
 
     log_info("DictService", "Registered StarDict: " + info.bookname +
                             " (idx=" + std::to_string(info.idx_file_size / 1024) + "KB)");
-    dicts_.push_back(std::move(info));
+    out.push_back(std::move(info));
     return true;
 }
 
@@ -662,16 +761,19 @@ bool DictService::query_stardict(const StarDictInfo& d, const std::string& word,
             if (buf[i] != 0) continue;
             size_t cand = i + 1 + static_cast<size_t>(meta_bytes);
             if (cand >= n) break;
-            std::string k1, k2, k3;
-            uint64_t o1 = 0, o2 = 0, o3 = 0;
-            uint32_t l1 = 0, l2 = 0, l3 = 0;
-            size_t p1 = 0, p2 = 0, p3 = 0;
+            std::string k1, k2, k3, k4;
+            uint64_t o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+            uint32_t l1 = 0, l2 = 0, l3 = 0, l4 = 0;
+            size_t p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+            // Even if cand landed mid-word (from a 0x00 inside metadata), scanning to its '\0'+meta
+            // lands on p1 which is mathematically guaranteed to be an exact entry start!
             if (!parse_in_buf(buf, n, cand, k1, o1, l1, p1)) continue;
             if (!parse_in_buf(buf, n, p1, k2, o2, l2, p2)) continue;
-            if (stardict_strcmp(k1.c_str(), k2.c_str()) > 0) continue;
             if (!parse_in_buf(buf, n, p2, k3, o3, l3, p3)) continue;
             if (stardict_strcmp(k2.c_str(), k3.c_str()) > 0) continue;
-            return pos + static_cast<int64_t>(cand);
+            if (!parse_in_buf(buf, n, p3, k4, o4, l4, p4)) continue;
+            if (stardict_strcmp(k3.c_str(), k4.c_str()) > 0) continue;
+            return pos + static_cast<int64_t>(p1);
         }
         return fsize;
     };
@@ -765,16 +867,122 @@ bool DictService::read_dict_slice(const StarDictInfo& d, uint64_t offset, uint32
     return true;
 }
 
+int DictService::local_dict_count() const {
+    std::lock_guard<std::mutex> lk(dicts_mu_);
+    return static_cast<int>(dicts_.size());
+}
+
 std::vector<std::string> DictService::local_dict_names() const {
+    std::lock_guard<std::mutex> lk(dicts_mu_);
     std::vector<std::string> out;
     out.reserve(dicts_.size());
     for (const auto& d : dicts_) out.push_back(d.bookname);
     return out;
 }
 
+bool DictService::start_background_download(const DictCatalogItem& item) {
+    {
+        std::lock_guard<std::mutex> lk(dl_mu_);
+        if (dl_prog_.active) return false;
+    }
+    if (dl_thread_.joinable()) dl_thread_.join();
+    dl_cancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(dl_mu_);
+        dl_prog_.active = true;
+        dl_prog_.dict_id = item.id;
+        dl_prog_.dict_name = item.name;
+        dl_prog_.pct = 0;
+        dl_prog_.extracting = false;
+        ++dl_prog_.revision;
+    }
+
+    dl_thread_ = std::thread([this, item]() {
+        // Dedicated HttpClient so background dict download NEVER blocks reading or sync!
+        HttpClient bg_http;
+        std::string dict_root = cfg_.data_dir + "/dict";
+        ::mkdir(dict_root.c_str(), 0755);
+        std::string zip_path = dict_root + "/_bg_" + item.dir_name + ".zip.tmp";
+
+        int last_pct = -5;
+        std::string err;
+        auto hdrs = build_dict_download_headers(item.url, cfg_);
+        bool dl_ok = bg_http.download_file(item.url, zip_path, [&](int64_t now_b, int64_t tot_b) {
+            if (dl_cancel_.load()) return false;
+            int64_t denom = (tot_b > 0) ? tot_b : std::max<int64_t>(1, item.approx_bytes);
+            int pct = static_cast<int>(std::min<int64_t>(99, (now_b * 100) / denom));
+            if (pct - last_pct >= 5) {
+                last_pct = pct;
+                std::lock_guard<std::mutex> lk(dl_mu_);
+                dl_prog_.pct = pct;
+                ++dl_prog_.revision;
+            }
+            return true;
+        }, &err, hdrs);
+
+        bool inst_ok = false;
+        if (dl_ok && !dl_cancel_.load()) {
+            {
+                std::lock_guard<std::mutex> lk(dl_mu_);
+                dl_prog_.pct = 100;
+                dl_prog_.extracting = true;
+                ++dl_prog_.revision;
+            }
+            inst_ok = install_zip_file(zip_path, item.dir_name, &err);
+        }
+        std::remove(zip_path.c_str());
+
+        std::lock_guard<std::mutex> lk(dl_mu_);
+        dl_prog_.active = false;
+        dl_prog_.extracting = false;
+        if (dl_cancel_.load()) {
+            dl_notice_ = "已取消词典下载: " + item.name;
+        } else if (inst_ok) {
+            dl_notice_ = "离线词典已就绪: " + item.name;
+        } else {
+            dl_notice_ = "词典下载失败: " + (err.empty() ? std::string("网络错误") : err);
+        }
+        ++dl_prog_.revision;
+    });
+    return true;
+}
+
+void DictService::cancel_background_download() {
+    dl_cancel_.store(true);
+    if (dl_thread_.joinable()) {
+        dl_thread_.join();
+    }
+    std::lock_guard<std::mutex> lk(dl_mu_);
+    dl_prog_.active = false;
+    dl_prog_.extracting = false;
+    ++dl_prog_.revision;
+}
+
+DictDownloadProgress DictService::download_progress() const {
+    std::lock_guard<std::mutex> lk(dl_mu_);
+    return dl_prog_;
+}
+
+bool DictService::pop_download_notice(std::string& out_msg) {
+    std::lock_guard<std::mutex> lk(dl_mu_);
+    if (dl_notice_.empty()) return false;
+    out_msg = std::move(dl_notice_);
+    dl_notice_.clear();
+    return true;
+}
+
 std::vector<DictCatalogItem> DictService::list_catalog() const {
     std::string dict_root = cfg_.data_dir + "/dict";
     std::vector<DictCatalogItem> items = {
+        {
+            "moedict_revised",
+            "萌典·重编国语辞典 (古汉语/典故)",
+            "g0v开源 · 16万+ 词条/古籍引例/简繁互通",
+            "https://api.github.com/repos/xinli6/weread4kindle/releases/assets/968913120",
+            "moedict_revised",
+            18805784,
+            false
+        },
         {
             "wiktionary_zh_hans",
             "维基汉语词典 (简体·汉汉)",
@@ -821,24 +1029,48 @@ std::vector<DictCatalogItem> DictService::list_catalog() const {
 bool DictService::download_catalog_dict(const DictCatalogItem& item,
                                         const HttpClient::ProgressCb& progress_cb,
                                         std::string* err) {
-    if (item.url.empty() || item.dir_name.empty()) return false;
+    return install_zip_url(item.url, item.dir_name, progress_cb, err);
+}
+
+bool DictService::install_zip_file(const std::string& zip_path,
+                                   const std::string& dir_name,
+                                   std::string* err) {
+    if (zip_path.empty() || dir_name.empty()) return false;
     std::string dict_root = cfg_.data_dir + "/dict";
     ::mkdir(dict_root.c_str(), 0755);
 
-    std::string zip_path = dict_root + "/" + item.dir_name + ".zip.tmp";
-    std::string dest_dir = dict_root + "/" + item.dir_name;
+    std::string safe_dir;
+    for (unsigned char c : dir_name) {
+        if (std::isalnum(c) || c == '_' || c == '-') safe_dir.push_back(static_cast<char>(c));
+        else if (c == ' ' || c == '.') safe_dir.push_back('_');
+    }
+    if (safe_dir.empty()) safe_dir = "custom_dict";
+    std::string dest_dir = dict_root + "/" + safe_dir;
 
-    if (!http_.download_file(item.url, zip_path, progress_cb, err)) {
+    bool ok = extract_stardict_zip(zip_path, dest_dir, err);
+    if (ok) {
+        reload_local_dicts();
+        log_info("DictService", "Installed StarDict zip -> " + dest_dir);
+    }
+    return ok;
+}
+
+bool DictService::install_zip_url(const std::string& url,
+                                  const std::string& dir_name,
+                                  const HttpClient::ProgressCb& progress_cb,
+                                  std::string* err) {
+    if (url.empty() || dir_name.empty()) return false;
+    std::string dict_root = cfg_.data_dir + "/dict";
+    ::mkdir(dict_root.c_str(), 0755);
+
+    std::string zip_path = dict_root + "/_dl_" + dir_name + ".zip.tmp";
+    auto hdrs = build_dict_download_headers(url, cfg_);
+    if (!http_.download_file(url, zip_path, progress_cb, err, hdrs)) {
         std::remove(zip_path.c_str());
         return false;
     }
-
-    bool ok = extract_stardict_zip(zip_path, dest_dir, err);
+    bool ok = install_zip_file(zip_path, dir_name, err);
     std::remove(zip_path.c_str());
-    if (ok) {
-        reload_local_dicts();
-        log_info("DictService", "Installed catalog dict: " + item.name + " -> " + dest_dir);
-    }
     return ok;
 }
 
@@ -861,16 +1093,85 @@ bool DictService::remove_catalog_dict(const std::string& dir_name) {
     return true;
 }
 
+bool DictService::lookup_moedict(const std::string& query, std::vector<DictEntryResult>& out) {
+    if (query.empty() || is_ascii_word(query) || !http_.has_network_route()) return false;
+    std::string trad = zh_s2t(query);
+    std::vector<std::string> tries = {trad};
+    if (query != trad) tries.push_back(query);
+
+    Json j;
+    bool got_json = false;
+    for (const auto& q : tries) {
+        std::string url = "https://www.moedict.tw/uni/" + url_encode(q);
+        auto r = http_.get(url);
+        if (r.ok() && !r.body.empty() && Json::parse(r.body, j) && j.is_object() &&
+            j["heteronyms"].is_array() && !j["heteronyms"].as_array().empty()) {
+            got_json = true;
+            break;
+        }
+    }
+    if (!got_json) return false;
+    const Json& hets = j["heteronyms"];
+
+    std::string combined;
+    for (const auto& h : hets.as_array()) {
+        if (!h.is_object()) continue;
+        std::string py = h["pinyin"].as_string();
+        if (!py.empty()) {
+            if (!combined.empty()) combined += "\n\n";
+            combined += "[" + py + "]";
+        }
+        const Json& defs = h["definitions"];
+        if (!defs.is_array()) continue;
+        int idx = 1;
+        for (const auto& d : defs.as_array()) {
+            if (!d.is_object()) continue;
+            std::string def = d["def"].as_string();
+            if (def.empty()) continue;
+            std::string typ = d["type"].as_string();
+            if (!combined.empty()) combined += "\n";
+            combined += std::to_string(idx++) + ". ";
+            if (!typ.empty()) combined += "(" + typ + ") ";
+            combined += def;
+            if (d["quote"].is_array()) {
+                for (const auto& q : d["quote"].as_array()) {
+                    std::string qs = q.as_string();
+                    if (!qs.empty()) combined += "\n   引：" + qs;
+                }
+            }
+            if (d["example"].is_array()) {
+                for (const auto& ex : d["example"].as_array()) {
+                    std::string es = ex.as_string();
+                    if (!es.empty()) combined += "\n   例：" + es;
+                }
+            }
+        }
+    }
+    if (combined.empty()) return false;
+    DictEntryResult res;
+    res.dict_name = "萌典(国语辞典)";
+    res.headword = j["title"].as_string(query);
+    res.definition = std::move(combined);
+    res.from_online = true;
+    out.push_back(std::move(res));
+    return true;
+}
+
 bool DictService::lookup_online(const std::string& query, std::vector<DictEntryResult>& out) {
     if (query.empty() || !http_.has_network_route()) return false;
+    bool any = false;
+    if (!is_ascii_word(query)) {
+        if (lookup_moedict(query, out)) any = true;
+    }
+
     std::string url = "https://dict.youdao.com/suggest?num=3&ver=3.0&doctype=json&cache=false&le=en&q=" +
                       url_encode(query);
     auto r = http_.get(url);
-    if (!r.ok() || r.body.empty()) return false;
+    if (!r.ok() || r.body.empty()) return any;
     Json j;
-    if (!Json::parse(r.body, j) || !j.is_object()) return false;
+    if (!Json::parse(r.body, j) || !j.is_object()) return any;
     const Json& data = j["data"];
-    if (!data.is_object() || !data["entries"].is_array()) return false;
+    if (!data.is_object() || !data["entries"].is_array()) return any;
 
     std::string combined;
     for (const auto& item : data["entries"].as_array()) {
@@ -881,7 +1182,7 @@ bool DictService::lookup_online(const std::string& query, std::vector<DictEntryR
         if (!combined.empty()) combined += "\n\n";
         combined += ent + "\n" + exp;
     }
-    if (combined.empty()) return false;
+    if (combined.empty()) return any;
     DictEntryResult res;
     res.dict_name = "在线词典(有道)";
     res.headword = query;
@@ -892,7 +1193,12 @@ bool DictService::lookup_online(const std::string& query, std::vector<DictEntryR
 }
 
 std::vector<DictEntryResult> DictService::lookup(const std::string& raw_query, bool force_online) {
-    if (!scanned_) reload_local_dicts();
+    bool need_scan = false;
+    {
+        std::lock_guard<std::mutex> lk(dicts_mu_);
+        need_scan = !scanned_;
+    }
+    if (need_scan) reload_local_dicts();
     std::vector<DictEntryResult> results;
     std::string q = strip_punctuation(raw_query);
     if (q.empty()) return results;
@@ -920,9 +1226,21 @@ std::vector<DictEntryResult> DictService::lookup(const std::string& raw_query, b
             candidates.push_back(low.substr(0, low.size() - 3));
             candidates.push_back(low.substr(0, low.size() - 3) + "e");
         }
+    } else {
+        // Bidirectional Simplified <-> Traditional Chinese (简繁互通)
+        std::string trad = zh_s2t(q);
+        if (trad != q) candidates.push_back(trad);
+        std::string simp = zh_t2s(q);
+        if (simp != q && simp != trad) candidates.push_back(simp);
     }
 
-    for (const auto& d : dicts_) {
+    std::vector<StarDictInfo> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(dicts_mu_);
+        snapshot = dicts_;
+    }
+
+    for (const auto& d : snapshot) {
         for (const auto& cand : candidates) {
             std::string def;
             if (query_stardict(d, cand, def)) {

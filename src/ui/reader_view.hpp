@@ -9,8 +9,10 @@
 #include "ui/pinyin_engine.hpp"
 #include "weread/api.hpp"
 #include "weread/dict_service.hpp"
+#include "weread/dict_wifi_server.hpp"
 #include "weread/download_manager.hpp"
 #include "weread/sync.hpp"
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -50,6 +52,7 @@ private:
         NoteDetail,    // Popover card viewing a tapped highlight / thought in-text
         DictPopup,     // Half-screen offline StarDict + online fallback dictionary card
         DictManager,   // Full-screen free open-source StarDict downloader & local dict manager
+        DictWifiUpload,// Embedded LAN HTTP server + QR code for uploading .zip dicts from phone/PC
         BookDetail,    // Book synopsis & metadata card (opened by tapping top-bar title)
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
@@ -72,11 +75,13 @@ private:
     void render_write_thought(Canvas& canvas);
     void render_dict_popup(Canvas& canvas);
     void render_dict_manager(Canvas& canvas);
+    void render_dict_wifi_upload(Canvas& canvas);
     void render_book_detail(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
     void open_dict_lookup(const std::string& word);
     void open_dict_manager();
-    void run_dict_download(Canvas& canvas, int catalog_idx);
+    void open_dict_wifi_upload();
+    void close_dict_wifi_upload();
     void rebuild_dict_lines();
     void open_book_detail();
 
@@ -204,14 +209,16 @@ private:
     };
     mutable std::vector<HistoryChip> bs_history_chips_;
 
-    // Half-screen dictionary lookup & open-source dict manager state
+    // Half-screen dictionary lookup, background downloader & Wi-Fi upload state
     std::string dict_query_;
     std::vector<DictEntryResult> dict_results_;
     int dict_tab_idx_ = 0;
     int dict_page_ = 0;
     std::vector<std::string> dict_wrapped_lines_;
     std::vector<DictCatalogItem> dict_catalog_;
-    int pending_dict_download_idx_ = -1;
+    uint64_t last_dict_dl_rev_ = 0;
+    std::unique_ptr<DictWifiServer> dict_wifi_;
+    uint64_t last_wifi_rev_ = 0;
 
     // Jump-back state (return to previous page after in-book search or TOC jump)
     bool has_jump_back_ = false;

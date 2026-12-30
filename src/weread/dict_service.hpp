@@ -1,8 +1,11 @@
 #pragma once
 #include "core/config.hpp"
 #include "weread/http_client.hpp"
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace wr {
@@ -24,27 +27,54 @@ struct DictCatalogItem {
     bool installed = false;
 };
 
+struct DictDownloadProgress {
+    bool active = false;
+    std::string dict_id;
+    std::string dict_name;
+    int pct = 0;
+    bool extracting = false;
+    uint64_t revision = 0;
+};
+
 // Lightweight StarDict (.ifo/.idx/.dict/.dict.dz) + online fallback dictionary service.
 // Uses on-disk binary search on .idx so even 80MB+ dictionaries consume < 16KB RAM
 // and resolve words in < 5ms on Kindle Voyage.
 class DictService {
 public:
     DictService(HttpClient& http, const AppConfig& cfg);
+    ~DictService();
 
     // Scan local dictionary directories (weread4kindle/dict + koreader/data/dict).
     void reload_local_dicts();
 
-    int local_dict_count() const { return static_cast<int>(dicts_.size()); }
+    int local_dict_count() const;
     std::vector<std::string> local_dict_names() const;
 
     // Built-in free open-source StarDict catalog with live install status.
     std::vector<DictCatalogItem> list_catalog() const;
 
-    // Download & extract a catalog StarDict (.zip) into <data_dir>/dict/<dir_name>/
-    // using low-RAM streaming inflate, then reload local dictionaries.
+    // Start non-blocking background download + streaming unzip of a catalog dictionary
+    // (uses its own HttpClient so reading & page turns are never blocked!).
+    bool start_background_download(const DictCatalogItem& item);
+    void cancel_background_download();
+    DictDownloadProgress download_progress() const;
+    bool pop_download_notice(std::string& out_msg);
+
+    // Synchronous download & extract (used by Wi-Fi URL import thread)
     bool download_catalog_dict(const DictCatalogItem& item,
                                const HttpClient::ProgressCb& progress_cb,
                                std::string* err = nullptr);
+
+    // Install a StarDict .zip already saved on disk (used by Wi-Fi upload) into <data_dir>/dict/<dir_name>/
+    bool install_zip_file(const std::string& zip_path,
+                          const std::string& dir_name,
+                          std::string* err = nullptr);
+
+    // Download & install a StarDict .zip from an arbitrary direct HTTP(S) URL
+    bool install_zip_url(const std::string& url,
+                         const std::string& dir_name,
+                         const HttpClient::ProgressCb& progress_cb,
+                         std::string* err = nullptr);
 
     // Remove a previously downloaded catalog dictionary from <data_dir>/dict/<dir_name>/
     bool remove_catalog_dict(const std::string& dir_name);
@@ -65,16 +95,24 @@ private:
         int64_t dict_file_size = 0;
     };
 
-    void scan_dir(const std::string& dir_path, int depth = 0);
-    bool load_ifo(const std::string& ifo_path);
+    void scan_dir(const std::string& dir_path, int depth, std::vector<StarDictInfo>& out);
+    bool load_ifo(const std::string& ifo_path, std::vector<StarDictInfo>& out);
     bool query_stardict(const StarDictInfo& d, const std::string& word, std::string& out_def) const;
     bool read_dict_slice(const StarDictInfo& d, uint64_t offset, uint32_t length, std::string& out_raw) const;
+    bool lookup_moedict(const std::string& query, std::vector<DictEntryResult>& out);
     bool lookup_online(const std::string& query, std::vector<DictEntryResult>& out);
 
     HttpClient& http_;
     const AppConfig& cfg_;
+    mutable std::mutex dicts_mu_;
     std::vector<StarDictInfo> dicts_;
     bool scanned_ = false;
+
+    mutable std::mutex dl_mu_;
+    DictDownloadProgress dl_prog_;
+    std::string dl_notice_;
+    std::atomic<bool> dl_cancel_{false};
+    std::thread dl_thread_;
 };
 
 } // namespace wr

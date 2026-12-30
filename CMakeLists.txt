@@ -22,6 +22,7 @@ set(CORE_SOURCES
     src/weread/auth.cpp
     src/weread/api.cpp
     src/weread/dict_service.cpp
+    src/weread/dict_wifi_server.cpp
     src/weread/download_manager.cpp
     src/weread/sync.cpp
     src/ui/app.cpp

@@ -1,6 +1,7 @@
 #include "ui/reader_view.hpp"
 #include "core/json.hpp"
 #include "core/log.hpp"
+#include "render/qrcode.hpp"
 #include "render/image.hpp"
 #include <algorithm>
 #include <cctype>
@@ -171,6 +172,7 @@ bool ReaderView::open_book(const BookItem& book) {
 }
 
 void ReaderView::close_book() {
+    if (dict_wifi_) dict_wifi_->stop();
     // Do NOT stop background downloads! DownloadManager continues downloading after returning to Shelf.
     sync_.sync_now(static_cast<int64_t>(std::time(nullptr)));
 }
@@ -391,6 +393,32 @@ void ReaderView::run_font_download(Canvas& canvas, int font_idx) {
 
 void ReaderView::tick(int64_t now_sec) {
     sync_.tick(now_sec);
+
+    // 1. Background dictionary download progress & completion notices
+    std::string dict_notice;
+    if (dict_.pop_download_notice(dict_notice)) {
+        toast_msg_ = dict_notice;
+        dict_catalog_ = dict_.list_catalog();
+        if (panel_ == PanelMode::DictManager) dirty_ = true;
+        else footer_dirty_ = true;
+    } else {
+        auto dp = dict_.download_progress();
+        if (dp.revision != last_dict_dl_rev_) {
+            last_dict_dl_rev_ = dp.revision;
+            if (panel_ == PanelMode::DictManager) dirty_ = true;
+            else if (panel_ == PanelMode::None) footer_dirty_ = true;
+        }
+    }
+
+    // 2. Wi-Fi dictionary upload server live status
+    if (panel_ == PanelMode::DictWifiUpload && dict_wifi_) {
+        auto ws = dict_wifi_->status();
+        if (ws.revision != last_wifi_rev_) {
+            last_wifi_rev_ = ws.revision;
+            dirty_ = true;
+        }
+    }
+
     std::string done_bid, notice_msg;
     if (download_mgr_.pop_notice(done_bid, notice_msg)) {
         toast_msg_ = notice_msg;
@@ -1308,7 +1336,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 5e. Full-Screen Offline Dictionary Manager (one-click open-source StarDict download) ----
+    // ---- 5e. Full-Screen Offline Dictionary Manager (background download + Wi-Fi upload) ----
     if (panel_ == PanelMode::DictManager) {
         const int W = display_.width();
         auto close_mgr = [&]() {
@@ -1324,29 +1352,58 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             return ReaderAction::None;
         }
         if (ev.type == EventType::Tap) {
-            // Top bar [返回] button
-            if (ev.y < 114 && ev.x >= W - 160) {
-                close_mgr();
+            // Top bar: [Wi-Fi 传词典] (W - 368 .. W - 160) | [返回] (W - 148 .. W)
+            if (ev.y < 114) {
+                if (ev.x >= W - 160) {
+                    close_mgr();
+                } else if (ev.x >= W - 380) {
+                    open_dict_wifi_upload();
+                }
                 return ReaderAction::None;
             }
-            // Catalog rows (y = 186 + i * 164, h = 156)
+            // Catalog rows (y = 180 + i * 144, h = 132)
+            auto dp = dict_.download_progress();
             for (int i = 0; i < static_cast<int>(dict_catalog_.size()); ++i) {
-                int ry = 186 + i * 164;
-                if (ev.y >= ry && ev.y < ry + 156) {
-                    if (ev.x >= W - 208) {
-                        if (dict_catalog_[static_cast<size_t>(i)].installed) {
-                            dict_.remove_catalog_dict(dict_catalog_[static_cast<size_t>(i)].dir_name);
+                int ry = 180 + i * 144;
+                if (ev.y >= ry && ev.y < ry + 132) {
+                    if (ev.x >= W - 224) {
+                        const auto& it = dict_catalog_[static_cast<size_t>(i)];
+                        if (dp.active && dp.dict_id == it.id) {
+                            dict_.cancel_background_download();
+                            toast_msg_ = "正在取消下载...";
+                            dirty_ = true;
+                        } else if (it.installed) {
+                            dict_.remove_catalog_dict(it.dir_name);
                             dict_catalog_ = dict_.list_catalog();
                             toast_msg_ = "已删除词典";
                             dirty_ = true;
+                        } else if (dp.active) {
+                            toast_msg_ = "已有词典正在后台下载，请稍候";
+                            dirty_ = true;
                         } else {
-                            pending_dict_download_idx_ = i;
+                            if (dict_.start_background_download(it)) {
+                                toast_msg_ = "已开始后台下载，可返回继续看书";
+                            }
                             dirty_ = true;
                         }
                     }
                     return ReaderAction::None;
                 }
             }
+        }
+        return ReaderAction::None;
+    }
+
+    // ---- 5f. Wi-Fi Dictionary Upload Overlay ----
+    if (panel_ == PanelMode::DictWifiUpload) {
+        const int W = display_.width();
+        if (ev.type == EventType::MenuToggle || ev.type == EventType::Quit) {
+            close_dict_wifi_upload();
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap && ev.y < 114 && ev.x >= W - 240) {
+            close_dict_wifi_upload();
+            return ReaderAction::None;
         }
         return ReaderAction::None;
     }
@@ -1714,12 +1771,6 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         run_font_download(canvas, idx);
         force_full_refresh = true;
     }
-    if (pending_dict_download_idx_ >= 0) {
-        int idx = pending_dict_download_idx_;
-        pending_dict_download_idx_ = -1;
-        run_dict_download(canvas, idx);
-        force_full_refresh = true;
-    }
 
     // Fast footer-only partial update when background download advances (zero distraction!)
     if (!dirty_ && !force_full_refresh && footer_dirty_ && panel_ == PanelMode::None) {
@@ -1732,10 +1783,13 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         std::string status_part;
         auto st_cur = download_mgr_.status_for(book_.book_id);
         auto sum = download_mgr_.active_summary();
+        auto dp = dict_.download_progress();
         if (st_cur.state == BookDownloadStatus::State::Downloading) {
             status_part = "后台下载 " + std::to_string(st_cur.done) + "/" + std::to_string(st_cur.total);
         } else if (st_cur.state == BookDownloadStatus::State::Queued) {
             status_part = "排队离线中";
+        } else if (dp.active) {
+            status_part = dp.extracting ? "词典解压中..." : ("词典下载 " + std::to_string(dp.pct) + "%");
         } else if (!toast_msg_.empty()) {
             status_part = toast_msg_;
         } else if (sum.active) {
@@ -1846,6 +1900,13 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
+    if (panel_ == PanelMode::DictWifiUpload) {
+        render_dict_wifi_upload(canvas);
+        if (cfg_.dark_mode) invert_canvas(canvas);
+        display_.present(canvas.data(), RefreshMode::QualityPartial);
+        return;
+    }
+
     // Crisp high-contrast header + Kindle-style bookmark ribbon in top-right corner when bookmarked
     std::string ch_title = (cur_chapter_pos_ < static_cast<int>(chapters_.size()))
         ? chapters_[static_cast<size_t>(cur_chapter_pos_)].title : "";
@@ -1909,10 +1970,13 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     std::string status_part;
     auto st_cur = download_mgr_.status_for(book_.book_id);
     auto sum = download_mgr_.active_summary();
+    auto dp_foot = dict_.download_progress();
     if (st_cur.state == BookDownloadStatus::State::Downloading) {
         status_part = "后台下载 " + std::to_string(st_cur.done) + "/" + std::to_string(st_cur.total);
     } else if (st_cur.state == BookDownloadStatus::State::Queued) {
         status_part = "排队离线中";
+    } else if (dp_foot.active) {
+        status_part = dp_foot.extracting ? "词典解压中..." : ("词典下载 " + std::to_string(dp_foot.pct) + "%");
     } else if (!toast_msg_.empty()) {
         status_part = toast_msg_;
     } else if (sum.active) {
@@ -4407,59 +4471,21 @@ void ReaderView::open_dict_manager() {
     dirty_ = true;
 }
 
-void ReaderView::run_dict_download(Canvas& canvas, int catalog_idx) {
-    if (catalog_idx < 0 || catalog_idx >= static_cast<int>(dict_catalog_.size())) return;
-    const DictCatalogItem item = dict_catalog_[static_cast<size_t>(catalog_idx)];
-
-    const int W = canvas.width();
-    const int H = canvas.height();
-    const int bw = W - 120;
-    const int box_h = 270;
-    const int bx = 60;
-    const int by = (H - box_h) / 2;
-    Rect modal_rect{bx, by, bw, box_h};
-
-    int last_pct = -10;
-    auto draw_dl = [&](int pct, const std::string& sub) {
-        canvas.fill_rect(bx, by, bw, box_h, 255);
-        canvas.stroke_rect(bx, by, bw, box_h, 3, 0);
-        font_.draw_text_clipped(canvas, bx + 40, by + 66, bw - 80, "下载词典 · " + item.name, 30, 0, true);
-        font_.draw_text_clipped(canvas, bx + 40, by + 118, bw - 80, sub, 24, 50);
-
-        int bar_x = bx + 40, bar_y = by + 150, bar_w = bw - 80, bar_h = 16;
-        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, 230);
-        int fill_w = bar_w * std::clamp(pct, 0, 100) / 100;
-        if (fill_w > 0) canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, 0);
-
-        std::string hint = "轻触任意处取消";
-        int hw = font_.measure_width(hint, 22);
-        font_.draw_text(canvas, bx + (bw - hw) / 2, by + box_h - 30, hint, 22, 110);
-        display_.present(canvas.data(), RefreshMode::FastPartial, &modal_rect);
-    };
-
-    draw_dl(0, "正在连接开源词典镜像...");
-    std::string err;
-    bool ok = dict_.download_catalog_dict(item, [&](int64_t now_b, int64_t total_b) {
-        int64_t denom = (total_b > 0) ? total_b : std::max<int64_t>(1, item.approx_bytes);
-        int pct = static_cast<int>(std::min<int64_t>(100, (now_b * 100) / denom));
-        if (pct - last_pct >= 3 || pct == 100) {
-            last_pct = pct;
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.1f / %.1f MB (%d%%)",
-                          now_b / 1048576.0, denom / 1048576.0, pct);
-            draw_dl(pct, pct >= 100 ? "正在流式解压并建立索引..." : std::string(buf));
-        }
-        InputEvent ev = input_.poll(0);
-        if (ev.type == EventType::Tap || ev.type == EventType::Quit) return false;
-        return true;
-    }, &err);
-
-    dict_catalog_ = dict_.list_catalog();
-    if (ok) {
-        toast_msg_ = "已安装: " + item.name;
-    } else {
-        toast_msg_ = "下载失败: " + (err.empty() ? std::string("请检查网络连接") : err);
+void ReaderView::open_dict_wifi_upload() {
+    if (!dict_wifi_) {
+        dict_wifi_ = std::make_unique<DictWifiServer>(dict_, cfg_);
     }
+    dict_wifi_->start(8088);
+    last_wifi_rev_ = dict_wifi_->status().revision;
+    panel_ = PanelMode::DictWifiUpload;
+    dirty_ = true;
+}
+
+void ReaderView::close_dict_wifi_upload() {
+    if (dict_wifi_) dict_wifi_->stop();
+    dict_.reload_local_dicts();
+    dict_catalog_ = dict_.list_catalog();
+    panel_ = PanelMode::DictManager;
     dirty_ = true;
 }
 
@@ -4468,44 +4494,63 @@ void ReaderView::render_dict_manager(Canvas& canvas) {
     const int H = canvas.height();
     canvas.clear(255);
 
-    // Top bar (0 .. 114)
+    // Top bar (0 .. 114): title + [Wi-Fi 传词典] + [返回]
     font_.draw_text(canvas, 48, 72, "离线词典管理", 38, 0, true);
+    int wx = W - 368;
+    canvas.fill_rect(wx, 30, 204, 54, 242);
+    canvas.stroke_rect(wx, 30, 204, 54, 2, 0);
+    int ww = font_.measure_width("Wi-Fi 传词典", 24);
+    font_.draw_text(canvas, wx + (204 - ww) / 2, 65, "Wi-Fi 传词典", 24, 0, true);
+
     int bx = W - 148;
     canvas.stroke_rect(bx, 30, 104, 54, 2, 40);
     int bw = font_.measure_width("返回", 26);
     font_.draw_text(canvas, bx + (104 - bw) / 2, 66, "返回", 26, 0);
     canvas.draw_hline(0, 114, W, 120);
 
-    // Section 1: Free open-source StarDict one-click catalog
-    font_.draw_text(canvas, 48, 162, "免费开源词典（一键下载 · StarDict 格式）", 26, 70, true);
+    // Section 1: Free open-source StarDict one-click background download catalog
+    auto dp = dict_.download_progress();
+    font_.draw_text(canvas, 48, 158, "免费开源词典（后台下载，不中断阅读）", 26, 70, true);
     for (int i = 0; i < static_cast<int>(dict_catalog_.size()); ++i) {
         const auto& it = dict_catalog_[static_cast<size_t>(i)];
-        int ry = 186 + i * 164;
-        canvas.stroke_rect(48, ry, W - 96, 148, 1, 180);
+        int ry = 180 + i * 144;
+        canvas.stroke_rect(48, ry, W - 96, 132, 1, 180);
 
-        font_.draw_text_clipped(canvas, 72, ry + 50, W - 300, it.name, 30, 0, true);
-        font_.draw_text_clipped(canvas, 72, ry + 92, W - 300, it.desc, 23, 70);
+        font_.draw_text_clipped(canvas, 72, ry + 44, W - 320, it.name, 29, 0, true);
+        font_.draw_text_clipped(canvas, 72, ry + 82, W - 320, it.desc, 22, 70);
 
+        bool is_dl = (dp.active && dp.dict_id == it.id);
         char szbuf[32];
         std::snprintf(szbuf, sizeof(szbuf), "约 %.1f MB", it.approx_bytes / 1048576.0);
-        std::string meta = std::string(szbuf) + (it.installed ? "  ·  已安装" : "  ·  未安装");
-        font_.draw_text_clipped(canvas, 72, ry + 128, W - 300, meta, 22, it.installed ? 30 : 110);
+        std::string meta = std::string(szbuf);
+        if (is_dl) {
+            meta += dp.extracting ? "  ·  后台解压安装中..." : ("  ·  后台下载中 " + std::to_string(dp.pct) + "%");
+        } else {
+            meta += it.installed ? "  ·  已安装" : "  ·  未安装";
+        }
+        font_.draw_text_clipped(canvas, 72, ry + 114, W - 320, meta, 21, (it.installed || is_dl) ? 20 : 110);
 
-        if (it.installed) {
+        if (is_dl) {
+            int ax = W - 216;
+            canvas.stroke_rect(ax, ry + 38, 148, 56, 2, 0);
+            std::string lbl = dp.extracting ? "解压中" : (std::to_string(dp.pct) + "% 取消");
+            int aw = font_.measure_width(lbl, 23);
+            font_.draw_text(canvas, ax + (148 - aw) / 2, ry + 74, lbl, 23, 0, true);
+        } else if (it.installed) {
             int ax = W - 196;
-            canvas.stroke_rect(ax, ry + 44, 128, 58, 2, 100);
+            canvas.stroke_rect(ax, ry + 38, 128, 56, 2, 100);
             int aw = font_.measure_width("删除", 25);
-            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 82, "删除", 25, 50);
+            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 75, "删除", 25, 50);
         } else {
             int ax = W - 196;
-            canvas.fill_rect(ax, ry + 44, 128, 58, 0);
+            canvas.fill_rect(ax, ry + 38, 128, 56, 0);
             int aw = font_.measure_width("下载", 25);
-            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 82, "下载", 25, 255, true);
+            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 75, "下载", 25, 255, true);
         }
     }
 
     // Section 2: Currently loaded local dictionaries (App + shared KOReader)
-    int sec2_y = 186 + static_cast<int>(dict_catalog_.size()) * 164 + 34;
+    int sec2_y = 180 + static_cast<int>(dict_catalog_.size()) * 144 + 28;
     canvas.draw_hline(48, sec2_y - 24, W - 96, 200);
     auto names = dict_.local_dict_names();
     std::string sec2_title = "本机已加载离线词典（共 " + std::to_string(names.size()) + " 本）";
@@ -4513,7 +4558,7 @@ void ReaderView::render_dict_manager(Canvas& canvas) {
 
     if (names.empty()) {
         font_.draw_text_clipped(canvas, 48, sec2_y + 58, W - 96,
-                                "暂未检测到本地词典，可点击上方「下载」直接安装，或联网自动使用有道查词。", 24, 90);
+                                "暂未检测到本地词典，可点击上方「下载」或「Wi-Fi 传词典」导入。", 24, 90);
     } else {
         int y = sec2_y + 56;
         for (size_t i = 0; i < names.size() && y < H - 108; ++i) {
@@ -4526,8 +4571,65 @@ void ReaderView::render_dict_manager(Canvas& canvas) {
     canvas.draw_hline(0, H - 84, W, 180);
     std::string footer = !toast_msg_.empty()
         ? toast_msg_
-        : "词典目录: /mnt/us/weread4kindle/dict/（同时自动共享 KOReader 词典）";
+        : "联网查词自动包含萌典(古汉语/典故)与有道，支持简繁互通";
     font_.draw_text_clipped(canvas, 48, H - 32, W - 96, footer, 23, !toast_msg_.empty() ? 0 : 100);
+}
+
+void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
+    const int W = canvas.width();
+    const int H = canvas.height();
+    canvas.clear(255);
+
+    // Top bar
+    font_.draw_text(canvas, 48, 72, "Wi-Fi 传词典", 38, 0, true);
+    int bx = W - 228;
+    canvas.stroke_rect(bx, 30, 184, 54, 2, 0);
+    int bw = font_.measure_width("停止并返回", 25);
+    font_.draw_text(canvas, bx + (184 - bw) / 2, 66, "停止并返回", 25, 0, true);
+    canvas.draw_hline(0, 114, W, 120);
+
+    DictWifiStatus ws = dict_wifi_ ? dict_wifi_->status() : DictWifiStatus{};
+    std::string url = ws.url.empty() ? "未检测到 Wi-Fi 连接" : ws.url;
+
+    // QR Code in upper center for instant phone scan
+    int qr_center_y = 350;
+    QrCode qr;
+    if (ws.running && !ws.url.empty() && QrCode::encode_text(ws.url, qr)) {
+        qr.draw(canvas, W / 2, qr_center_y, 340);
+    } else {
+        canvas.stroke_rect(W / 2 - 150, qr_center_y - 150, 300, 300, 2, 160);
+        int tw = font_.measure_width("等待 Wi-Fi", 28);
+        font_.draw_text(canvas, (W - tw) / 2, qr_center_y + 10, "等待 Wi-Fi", 28, 100);
+    }
+
+    // Large bold URL box
+    int url_y = 590;
+    canvas.fill_rect(64, url_y - 48, W - 128, 74, 244);
+    canvas.stroke_rect(64, url_y - 48, W - 128, 74, 2, 0);
+    int uw = font_.measure_width(url, 36);
+    font_.draw_text_clipped(canvas, std::max(80, (W - uw) / 2), url_y, W - 160, url, 36, 0, true);
+
+    // 4-step instructions
+    int gy = 696;
+    font_.draw_text(canvas, 72, gy, "使用步骤：", 28, 0, true);
+    font_.draw_text_clipped(canvas, 72, gy + 50, W - 144, "1. 确保手机或电脑与 Kindle 连接同一个 Wi-Fi 网络", 26, 40);
+    font_.draw_text_clipped(canvas, 72, gy + 96, W - 144, "2. 手机扫码，或在浏览器地址栏输入上方网址", 26, 40);
+    font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 上传任意 StarDict 词典 .zip 包（或直接粘贴网盘/NAS直链）", 26, 40);
+    font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传后 Kindle 自动流式解压到 dict 目录，立即生效", 26, 40);
+
+    // Live status card
+    int sy = 960;
+    canvas.fill_rect(64, sy, W - 128, 160, 248);
+    canvas.stroke_rect(64, sy, W - 128, 160, 2, 120);
+    std::string st_hdr = "当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 本词典）";
+    font_.draw_text(canvas, 92, sy + 52, st_hdr, 26, 70, true);
+    font_.draw_text_clipped(canvas, 92, sy + 112, W - 184,
+                            ws.message.empty() ? "等待手机或电脑连接上传..." : ws.message, 30, 0, true);
+
+    // Bottom hint
+    canvas.draw_hline(0, H - 84, W, 180);
+    font_.draw_text_clipped(canvas, 48, H - 32, W - 96,
+                            "提示：传词典期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」关闭服务。", 23, 90);
 }
 
 } // namespace wr

@@ -110,6 +110,7 @@ RUN mkdir -p build && cd build && \
     /src/src/weread/auth.cpp \
     /src/src/weread/api.cpp \
     /src/src/weread/dict_service.cpp \
+    /src/src/weread/dict_wifi_server.cpp \
     /src/src/weread/download_manager.cpp \
     /src/src/weread/sync.cpp \
     /src/src/ui/app.cpp \

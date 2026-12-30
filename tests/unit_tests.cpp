@@ -179,8 +179,15 @@ int main() {
         entries.push_back({"一", "数词：最小的正整数"});
         entries.push_back({"啤酒", "一种以麦芽、啤酒花酿造的酒"});
         entries.push_back({"经济", "社会物质生产和再生产活动"});
+        entries.push_back({"一丁不識", "連最簡單的字都不認識"});
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
+            const unsigned char* pa = reinterpret_cast<const unsigned char*>(a.first.c_str());
+            const unsigned char* pb = reinterpret_cast<const unsigned char*>(b.first.c_str());
+            while (*pa && *pb) {
+                if (*pa != *pb) return *pa < *pb;
+                ++pa; ++pb;
+            }
+            return *pa < *pb;
         });
 
         std::ofstream df("/tmp/weread4kindle_dict_test/dict/test.dict", std::ios::binary);
@@ -238,6 +245,15 @@ int main() {
         auto r4 = dict.lookup("一");
         EXPECT(!r4.empty());
         EXPECT(r4[0].definition.find("正整数") != std::string::npos);
+
+        // Simplified <-> Traditional cross-lookup (简繁互通)
+        auto r5 = dict.lookup("經濟"); // Traditional query -> Simplified entry "经济"
+        EXPECT(!r5.empty());
+        EXPECT(r5[0].headword == "经济");
+
+        auto r6 = dict.lookup("一丁不识"); // Simplified query -> Traditional entry "一丁不識"
+        EXPECT(!r6.empty());
+        EXPECT(r6[0].headword == "一丁不識");
     }
 
     std::cout << "ALL UNIT TESTS PASSED!\n";
