@@ -224,6 +224,16 @@ bool DictWifiServer::start(int preferred_port) {
     }
 
     listen_fd_ = fd;
+#ifdef TARGET_KINDLE
+    {
+        char cmd[128];
+        std::snprintf(cmd, sizeof(cmd),
+                      "iptables -I INPUT -p tcp --dport %d -j ACCEPT >/dev/null 2>&1",
+                      bound_port);
+        int rc = std::system(cmd);
+        (void)rc;
+    }
+#endif
     std::string ip = detect_lan_ip();
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -240,6 +250,11 @@ bool DictWifiServer::start(int preferred_port) {
 
 void DictWifiServer::stop() {
     stop_flag_.store(true);
+    int prev_port = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        prev_port = st_.port;
+    }
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
         ::close(listen_fd_);
@@ -248,8 +263,21 @@ void DictWifiServer::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+#ifdef TARGET_KINDLE
+    if (prev_port > 0) {
+        char cmd[128];
+        std::snprintf(cmd, sizeof(cmd),
+                      "iptables -D INPUT -p tcp --dport %d -j ACCEPT >/dev/null 2>&1",
+                      prev_port);
+        int rc = std::system(cmd);
+        (void)rc;
+    }
+#else
+    (void)prev_port;
+#endif
     std::lock_guard<std::mutex> lk(mu_);
     st_.running = false;
+    st_.port = 0;
     ++st_.revision;
 }
 

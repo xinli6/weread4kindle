@@ -548,6 +548,200 @@ bool extract_stardict_zip(const std::string& zip_path, const std::string& dest_d
     return true;
 }
 
+std::string strip_moedict_tags(const std::string& s) {
+    if (s.find("{[") == std::string::npos) return trim_str(s);
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '{' && i + 1 < s.size() && s[i + 1] == '[') {
+            size_t end = s.find("]}", i + 2);
+            if (end != std::string::npos) {
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return trim_str(out);
+}
+
+bool convert_moedict_json_to_stardict(const std::string& json_path,
+                                      const std::string& dest_dir,
+                                      std::atomic<bool>* cancel_flag,
+                                      std::string* err) {
+    FILE* in = std::fopen(json_path.c_str(), "rb");
+    if (!in) { if (err) *err = "无法打开萌典数据文件"; return false; }
+
+    ::mkdir(dest_dir.c_str(), 0755);
+    std::string dict_path = dest_dir + "/moedict-revised.dict";
+    std::string idx_path  = dest_dir + "/moedict-revised.idx";
+    std::string ifo_path  = dest_dir + "/moedict-revised.ifo";
+
+    FILE* df = std::fopen(dict_path.c_str(), "wb");
+    if (!df) { std::fclose(in); if (err) *err = "无法创建词典数据文件"; return false; }
+
+    struct IdxRec {
+        std::string word;
+        uint32_t off;
+        uint32_t len;
+    };
+    std::vector<IdxRec> recs;
+    recs.reserve(165000);
+
+    std::vector<char> buf(65536);
+    std::string obj;
+    obj.reserve(4096);
+    bool in_str = false;
+    bool esc = false;
+    int depth = 0;
+    uint64_t cur_off = 0;
+    size_t processed = 0;
+    bool cancelled = false;
+
+    auto handle_object = [&]() {
+        Json j;
+        if (!Json::parse(obj, j) || !j.is_object()) return;
+        std::string title = trim_str(j["title"].as_string());
+        if (title.empty() || title.size() > 180 || title.find("{[") != std::string::npos) return;
+
+        const Json& hets = j["heteronyms"];
+        if (!hets.is_array() || hets.as_array().empty()) return;
+
+        std::string body;
+        for (const auto& h : hets.as_array()) {
+            if (!h.is_object()) continue;
+            std::string py = trim_str(h["pinyin"].as_string());
+            if (!py.empty()) {
+                if (!body.empty()) body += "\n";
+                body += "[" + py + "]";
+            }
+            const Json& defs = h["definitions"];
+            if (!defs.is_array()) continue;
+            int idx = 1;
+            for (const auto& d : defs.as_array()) {
+                if (!d.is_object()) continue;
+                std::string df_txt = strip_moedict_tags(d["def"].as_string());
+                if (df_txt.empty()) continue;
+                std::string tp = trim_str(d["type"].as_string());
+                if (!body.empty()) body += "\n";
+                body += std::to_string(idx++) + ". ";
+                if (!tp.empty()) body += "(" + tp + ") ";
+                body += df_txt;
+                if (d["quote"].is_array()) {
+                    for (const auto& q : d["quote"].as_array()) {
+                        std::string qs = strip_moedict_tags(q.as_string());
+                        if (!qs.empty()) body += "\n  引：" + qs;
+                    }
+                }
+                if (d["example"].is_array()) {
+                    for (const auto& ex : d["example"].as_array()) {
+                        std::string es = strip_moedict_tags(ex.as_string());
+                        if (!es.empty()) body += "\n  例：" + es;
+                    }
+                }
+            }
+        }
+        if (body.empty()) return;
+        if (cur_off + body.size() > 0xFFFFFFFFULL) return;
+        if (std::fwrite(body.data(), 1, body.size(), df) != body.size()) return;
+        recs.push_back({std::move(title), static_cast<uint32_t>(cur_off), static_cast<uint32_t>(body.size())});
+        cur_off += body.size();
+    };
+
+    while (true) {
+        if (cancel_flag && cancel_flag->load()) { cancelled = true; break; }
+        size_t n = std::fread(buf.data(), 1, buf.size(), in);
+        if (n == 0) break;
+        for (size_t i = 0; i < n; ++i) {
+            char c = buf[i];
+            if (depth > 0) obj.push_back(c);
+            if (in_str) {
+                if (esc) { esc = false; }
+                else if (c == '\\') { esc = true; }
+                else if (c == '"') { in_str = false; }
+            } else {
+                if (c == '"') {
+                    in_str = true;
+                } else if (c == '{') {
+                    if (depth == 0) {
+                        obj.clear();
+                        obj.push_back('{');
+                    }
+                    ++depth;
+                } else if (c == '}') {
+                    if (depth > 0) {
+                        --depth;
+                        if (depth == 0) {
+                            handle_object();
+                            obj.clear();
+                            if ((++processed & 255) == 0 && cancel_flag && cancel_flag->load()) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (cancelled) break;
+    }
+
+    std::fclose(in);
+    std::fclose(df);
+
+    if (cancelled || recs.empty()) {
+        std::remove(dict_path.c_str());
+        if (err) *err = cancelled ? "已取消" : "萌典 JSON 解析为空";
+        return false;
+    }
+
+    std::sort(recs.begin(), recs.end(), [](const IdxRec& a, const IdxRec& b) {
+        return stardict_strcmp(a.word.c_str(), b.word.c_str()) < 0;
+    });
+
+    FILE* xf = std::fopen(idx_path.c_str(), "wb");
+    if (!xf) {
+        std::remove(dict_path.c_str());
+        if (err) *err = "无法创建索引文件";
+        return false;
+    }
+    uint64_t idx_size = 0;
+    for (const auto& r : recs) {
+        std::fwrite(r.word.data(), 1, r.word.size(), xf);
+        unsigned char meta[9] = {
+            0,
+            static_cast<unsigned char>((r.off >> 24) & 0xFF),
+            static_cast<unsigned char>((r.off >> 16) & 0xFF),
+            static_cast<unsigned char>((r.off >> 8) & 0xFF),
+            static_cast<unsigned char>(r.off & 0xFF),
+            static_cast<unsigned char>((r.len >> 24) & 0xFF),
+            static_cast<unsigned char>((r.len >> 16) & 0xFF),
+            static_cast<unsigned char>((r.len >> 8) & 0xFF),
+            static_cast<unsigned char>(r.len & 0xFF)
+        };
+        std::fwrite(meta, 1, 9, xf);
+        idx_size += r.word.size() + 9;
+    }
+    std::fclose(xf);
+
+    std::ofstream ifo(ifo_path);
+    if (!ifo.is_open()) {
+        std::remove(dict_path.c_str());
+        std::remove(idx_path.c_str());
+        if (err) *err = "无法创建词典信息文件";
+        return false;
+    }
+    ifo << "StarDict's dict ifo file\n"
+        << "version=3.0.0\n"
+        << "bookname=萌典·重编国语辞典修订本\n"
+        << "wordcount=" << recs.size() << "\n"
+        << "idxfilesize=" << idx_size << "\n"
+        << "sametypesequence=m\n"
+        << "description=g0v/moedict-data (CC BY-ND 3.0 TW)\n";
+    ifo.close();
+    return true;
+}
+
 } // namespace
 
 DictService::DictService(HttpClient& http, const AppConfig& cfg)
@@ -902,12 +1096,20 @@ bool DictService::start_background_download(const DictCatalogItem& item) {
         HttpClient bg_http;
         std::string dict_root = cfg_.data_dir + "/dict";
         ::mkdir(dict_root.c_str(), 0755);
-        std::string zip_path = dict_root + "/_bg_" + item.dir_name + ".zip.tmp";
+        bool is_json_src = ends_with_ci(item.url, ".json");
+        std::string dl_path = dict_root + "/_bg_" + item.dir_name + (is_json_src ? ".json.tmp" : ".zip.tmp");
+
+        std::string dl_url = item.url;
+        if (!cfg_.update_mirror.empty() &&
+            (dl_url.rfind("https://github.com/", 0) == 0 ||
+             dl_url.rfind("https://raw.githubusercontent.com/", 0) == 0)) {
+            dl_url = cfg_.update_mirror + dl_url;
+        }
 
         int last_pct = -5;
         std::string err;
-        auto hdrs = build_dict_download_headers(item.url, cfg_);
-        bool dl_ok = bg_http.download_file(item.url, zip_path, [&](int64_t now_b, int64_t tot_b) {
+        auto hdrs = build_dict_download_headers(dl_url, cfg_);
+        bool dl_ok = bg_http.download_file(dl_url, dl_path, [&](int64_t now_b, int64_t tot_b) {
             if (dl_cancel_.load()) return false;
             int64_t denom = (tot_b > 0) ? tot_b : std::max<int64_t>(1, item.approx_bytes);
             int pct = static_cast<int>(std::min<int64_t>(99, (now_b * 100) / denom));
@@ -928,9 +1130,13 @@ bool DictService::start_background_download(const DictCatalogItem& item) {
                 dl_prog_.extracting = true;
                 ++dl_prog_.revision;
             }
-            inst_ok = install_zip_file(zip_path, item.dir_name, &err);
+            if (is_json_src) {
+                inst_ok = install_moedict_json_file(dl_path, item.dir_name, &dl_cancel_, &err);
+            } else {
+                inst_ok = install_zip_file(dl_path, item.dir_name, &err);
+            }
         }
-        std::remove(zip_path.c_str());
+        std::remove(dl_path.c_str());
 
         std::lock_guard<std::mutex> lk(dl_mu_);
         dl_prog_.active = false;
@@ -977,10 +1183,10 @@ std::vector<DictCatalogItem> DictService::list_catalog() const {
         {
             "moedict_revised",
             "萌典·重编国语辞典 (古汉语/典故)",
-            "g0v开源 · 16万+ 词条/古籍引例/简繁互通",
-            "https://api.github.com/repos/xinli6/weread4kindle/releases/assets/968913120",
+            "直连 g0v 开源源 · 本机流式生成 StarDict (16万词条)",
+            "https://raw.githubusercontent.com/g0v/moedict-data/main/dict-revised_bkup.json",
             "moedict_revised",
-            18805784,
+            20458374,
             false
         },
         {
@@ -1051,6 +1257,23 @@ bool DictService::install_zip_file(const std::string& zip_path,
     if (ok) {
         reload_local_dicts();
         log_info("DictService", "Installed StarDict zip -> " + dest_dir);
+    }
+    return ok;
+}
+
+bool DictService::install_moedict_json_file(const std::string& json_path,
+                                            const std::string& dir_name,
+                                            std::atomic<bool>* cancel_flag,
+                                            std::string* err) {
+    if (json_path.empty() || dir_name.empty()) return false;
+    std::string dict_root = cfg_.data_dir + "/dict";
+    ::mkdir(dict_root.c_str(), 0755);
+    std::string dest_dir = dict_root + "/" + dir_name;
+
+    bool ok = convert_moedict_json_to_stardict(json_path, dest_dir, cancel_flag, err);
+    if (ok) {
+        reload_local_dicts();
+        log_info("DictService", "Built local StarDict from moedict JSON -> " + dest_dir);
     }
     return ok;
 }

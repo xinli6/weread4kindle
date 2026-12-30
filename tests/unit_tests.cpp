@@ -254,6 +254,28 @@ int main() {
         auto r6 = dict.lookup("一丁不识"); // Simplified query -> Traditional entry "一丁不識"
         EXPECT(!r6.empty());
         EXPECT(r6[0].headword == "一丁不識");
+
+        // 9. Streaming g0v/moedict-data JSON -> local StarDict conversion + 简繁互通 lookup
+        std::string moe_json = "/tmp/weread4kindle_dict_test/sample_moedict.json";
+        {
+            std::ofstream mf(moe_json);
+            mf << R"([
+                {"title":"{[8e40]}","heteronyms":[{"definitions":[{"def":"異體字"}]}]},
+                {"title":"經濟","heteronyms":[{"pinyin":"jīng jì","definitions":[{"type":"名","def":"經世濟民。","quote":["《宋史》：「以道德經濟為己任。」"]}]}]},
+                {"title":"啤酒","heteronyms":[{"pinyin":"pí jiǔ","definitions":[{"def":"以大麥與啤酒花釀製的酒。"}]}]}
+            ])";
+        }
+        std::string merr;
+        EXPECT(dict.install_moedict_json_file(moe_json, "moedict_unit", nullptr, &merr));
+        auto mr = dict.lookup("经济"); // Simplified query -> Traditional Moedict "經濟"
+        bool hit_moedict = false;
+        for (const auto& item : mr) {
+            if (item.dict_name.find("萌典") != std::string::npos &&
+                item.definition.find("經世濟民") != std::string::npos) {
+                hit_moedict = true;
+            }
+        }
+        EXPECT(hit_moedict);
     }
 
     std::cout << "ALL UNIT TESTS PASSED!\n";

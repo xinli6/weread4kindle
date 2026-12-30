@@ -70,6 +70,13 @@ public:
                           const std::string& dir_name,
                           std::string* err = nullptr);
 
+    // Stream-convert a g0v/moedict-data dict-revised JSON file on disk directly into
+    // a standard StarDict dictionary (.ifo/.idx/.dict) with minimal RAM (< 8MB).
+    bool install_moedict_json_file(const std::string& json_path,
+                                   const std::string& dir_name,
+                                   std::atomic<bool>* cancel_flag = nullptr,
+                                   std::string* err = nullptr);
+
     // Download & install a StarDict .zip from an arbitrary direct HTTP(S) URL
     bool install_zip_url(const std::string& url,
                          const std::string& dir_name,
