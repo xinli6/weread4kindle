@@ -1034,14 +1034,20 @@ bool WeReadApi::is_book_offline(const std::string& book_id) const {
     if (data.empty()) return false;
     const auto& updated = data[0]["updated"].as_array();
     if (updated.empty()) return false;
-    int total = 0, cached = 0;
+    int total = 0;
     for (const auto& item : updated) {
         int uid = item["chapterUid"].as_int(0);
         if (uid <= 0) continue;
         ++total;
-        if (is_chapter_cached(book_id, uid)) ++cached;
+        if (!is_chapter_cached(book_id, uid)) return false; // Short-circuit on first missing chapter!
     }
-    return total > 0 && cached >= total;
+    if (total > 0) {
+        // Persist .offline marker so future checks take a single stat() (< 0.05ms)
+        std::ofstream mf(marker);
+        if (mf.is_open()) mf << "1";
+        return true;
+    }
+    return false;
 }
 
 int WeReadApi::download_full_book(const BookItem& book, const std::vector<ChapterInfo>& chapters,
@@ -2290,13 +2296,23 @@ bool WeReadApi::add_to_shelf(const std::string& book_id, std::string* err) {
     return false;
 }
 
-bool WeReadApi::fetch_user_profile(UserProfile& out, std::string* err) {
+bool WeReadApi::fetch_user_profile(UserProfile& out, std::string* err, bool prefer_cache) {
     std::string vid = http_.get_cookie("wr_vid");
     std::string cache_file = cfg_.data_dir + "/profile_cache.json";
     std::string raw_json;
     bool from_cache = false;
 
-    if (!vid.empty()) {
+    if (prefer_cache) {
+        std::ifstream ifs(cache_file);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            raw_json = ss.str();
+            from_cache = !raw_json.empty();
+        }
+    }
+
+    if (raw_json.empty() && !vid.empty()) {
         std::string url = "https://weread.qq.com/web/user?userVid=" + vid;
         auto r = http_.get(url);
         if (r.ok()) {

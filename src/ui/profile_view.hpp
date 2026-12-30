@@ -74,6 +74,8 @@ private:
     int view_h_ = 1448;
     bool confirm_logout_ = false;
     bool dirty_ = true;
+    bool need_post_paint_refresh_ = false;
+    int64_t last_profile_sync_time_ = 0;
 
     // OTA online update state
     UpdateInfo update_info_;

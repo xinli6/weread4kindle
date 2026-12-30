@@ -102,7 +102,7 @@ std::string clean_dict_definition(const std::string& raw, bool is_html) {
         s.push_back(c);
     }
 
-    // Basic HTML entity decode
+    // Named + numeric (&#32;, &#39;, &#x20;, etc.) HTML entity decode
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
@@ -112,6 +112,38 @@ std::string clean_dict_definition(const std::string& raw, bool is_html) {
             if (s.compare(i, 5, "&amp;") == 0)  { out.push_back('&'); i += 4; continue; }
             if (s.compare(i, 6, "&nbsp;") == 0) { out.push_back(' '); i += 5; continue; }
             if (s.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 5; continue; }
+            if (i + 3 < s.size() && s[i + 1] == '#') {
+                size_t semi = s.find(';', i + 2);
+                if (semi != std::string::npos && semi - i <= 10) {
+                    bool is_hex = (s[i + 2] == 'x' || s[i + 2] == 'X');
+                    size_t num_start = i + (is_hex ? 3 : 2);
+                    if (num_start < semi) {
+                        char* endp = nullptr;
+                        unsigned long cp = std::strtoul(s.c_str() + num_start, &endp, is_hex ? 16 : 10);
+                        if (endp == s.c_str() + semi && cp > 0 && cp <= 0x10FFFF) {
+                            if (cp == 0xA0) cp = ' ';
+                            if (cp < 0x80) {
+                                out.push_back(static_cast<char>(cp));
+                            } else if (cp < 0x800) {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else if (cp < 0x10000) {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else {
+                                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            i = semi;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         out.push_back(s[i]);
     }

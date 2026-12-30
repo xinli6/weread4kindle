@@ -209,7 +209,7 @@ public:
     bool add_to_shelf(const std::string& book_id, std::string* err = nullptr);
 
     // Fetch current user's profile (nickname, avatar, location, medal) & cache avatar locally
-    bool fetch_user_profile(UserProfile& out, std::string* err = nullptr);
+    bool fetch_user_profile(UserProfile& out, std::string* err = nullptr, bool prefer_cache = false);
     bool fetch_avatar(const std::string& user_vid, const std::string& avatar_url, std::string& out_local_path);
 
     // Official WeRead Agent Gateway /readdata/detail (requires cfg_.weread_api_key or explicit override)

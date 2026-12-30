@@ -113,26 +113,28 @@ void ProfileView::enter(const std::vector<BookItem>& shelf_books) {
     });
     if (shelf_top_books_.size() > 10) shelf_top_books_.resize(10);
 
-    // Fetch user profile (nickname, avatar, location, medal)
-    api_.fetch_user_profile(profile_);
+    // Instant open: load cached profile & avatar from disk first (0 network latency!)
+    api_.fetch_user_profile(profile_, nullptr, true);
 
     if (!profile_.avatar_url.empty() && (!has_avatar_ || cached_avatar_vid_ != profile_.user_vid)) {
-        std::string avatar_path;
-        if (api_.fetch_avatar(profile_.user_vid, profile_.avatar_url, avatar_path) &&
-            load_eink_image(avatar_path, 164, 164, avatar_img_, ImageFitMode::Cover)) {
+        std::string avatar_path = cfg_.cache_dir() + "/covers/avatar_" +
+                                  (profile_.user_vid.empty() ? std::string("me") : profile_.user_vid) + ".img";
+        if (load_eink_image(avatar_path, 164, 164, avatar_img_, ImageFitMode::Cover)) {
             has_avatar_ = true;
             cached_avatar_vid_ = profile_.user_vid;
         }
     }
 
-    // If official WeRead API Key is configured, load overall reading stats
-    if (!cfg_.weread_api_key.empty()) {
-        refresh_official_stats("overall");
-    } else {
+    if (cfg_.weread_api_key.empty()) {
         official_overall_ = ReadingStats{};
         active_stats_ = ReadingStats{};
         stats_error_.clear();
     }
+
+    // Defer network refresh until AFTER first E-Ink paint, and throttle to at most once every 5 minutes
+    int64_t now = static_cast<int64_t>(std::time(nullptr));
+    need_post_paint_refresh_ = (last_profile_sync_time_ == 0 || (now - last_profile_sync_time_) >= 300 ||
+                                !has_avatar_ || (!cfg_.weread_api_key.empty() && !official_overall_.from_official_api));
 }
 
 ProfileAction ProfileView::handle_event(const InputEvent& ev) {
@@ -1119,6 +1121,39 @@ void ProfileView::render(Canvas& canvas, Display& display, bool full_refresh) {
         }
         dirty_ = true;
         render(canvas, display, false);
+    } else if (need_post_paint_refresh_ && sub_view_ == SubView::Main) {
+        need_post_paint_refresh_ = false;
+        last_profile_sync_time_ = static_cast<int64_t>(std::time(nullptr));
+
+        bool changed = false;
+        UserProfile fresh;
+        if (api_.fetch_user_profile(fresh, nullptr, false)) {
+            if (fresh.name != profile_.name || fresh.user_vid != profile_.user_vid ||
+                fresh.avatar_url != profile_.avatar_url || fresh.location != profile_.location) {
+                profile_ = std::move(fresh);
+                changed = true;
+            }
+        }
+        if (!profile_.avatar_url.empty() && (!has_avatar_ || cached_avatar_vid_ != profile_.user_vid)) {
+            std::string avatar_path;
+            if (api_.fetch_avatar(profile_.user_vid, profile_.avatar_url, avatar_path) &&
+                load_eink_image(avatar_path, 164, 164, avatar_img_, ImageFitMode::Cover)) {
+                has_avatar_ = true;
+                cached_avatar_vid_ = profile_.user_vid;
+                changed = true;
+            }
+        }
+        if (!cfg_.weread_api_key.empty()) {
+            int64_t prev_sec = official_overall_.total_read_sec;
+            refresh_official_stats("overall");
+            if (official_overall_.from_official_api && official_overall_.total_read_sec != prev_sec) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            dirty_ = true;
+            render(canvas, display, false);
+        }
     }
 }
 
