@@ -92,11 +92,38 @@ bool FontEngine::init(const std::string& preferred_font_path) {
             ft_face_ = face;
             loaded_path_ = path;
             log_info("FontEngine", "Loaded FreeType font: " + path);
-            return true;
+            break;
         }
     }
-    log_warn("FontEngine", "No FreeType font found; using fallback metrics");
-    return false;
+    if (!ft_face_) {
+        log_warn("FontEngine", "No FreeType font found; using fallback metrics");
+        return false;
+    }
+
+    // Load system fallback faces so IPA phonetics (ə ɪ ʊ ʌ ɔ ɒ ɑ ɜ ŋ θ ð ʃ ʒ ˈ ˌ ː),
+    // symbols, and rare CJK glyphs missing from decorative Chinese fonts render crisply!
+    const std::vector<std::string> fb_candidates = {
+        "/usr/java/lib/fonts/Code2000.ttf",
+        "/usr/java/lib/fonts/Bookerly-Regular.ttf",
+        "/usr/java/lib/fonts/Amazon-Ember-Regular.ttf",
+        "/usr/java/lib/fonts/Caecilia_LT_65_Medium.ttf",
+        "/mnt/us/koreader/fonts/noto/NotoSans-Regular.ttf",
+        "/mnt/us/koreader/fonts/freefont/FreeSerif.ttf",
+        "/usr/java/lib/fonts/MYingHei_B_18030.ttf",
+        "/usr/java/lib/fonts/STSongMedium.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+    };
+    for (const auto& path : fb_candidates) {
+        if (path == loaded_path_ || !file_exists(path)) continue;
+        FT_Face fb = nullptr;
+        if (FT_New_Face(lib, path.c_str(), 0, &fb) == 0) {
+            ft_fallbacks_.push_back(fb);
+            log_info("FontEngine", "Loaded fallback font: " + path);
+            if (ft_fallbacks_.size() >= 4) break;
+        }
+    }
+    return true;
 #else
     (void)preferred_font_path;
     log_warn("FontEngine", "Built without FreeType2 (simulator fallback mode)");
@@ -113,10 +140,15 @@ void FontEngine::shutdown() {
     lru_map_.clear();
     lru_list_.clear();
 #ifdef HAVE_FREETYPE
+    for (void* fb : ft_fallbacks_) {
+        if (fb) FT_Done_Face(static_cast<FT_Face>(fb));
+    }
+    ft_fallbacks_.clear();
     if (ft_face_) {
         FT_Done_Face(static_cast<FT_Face>(ft_face_));
         ft_face_ = nullptr;
     }
+    current_px_ = 0;
     if (ft_lib_) {
         FT_Done_FreeType(static_cast<FT_Library>(ft_lib_));
         ft_lib_ = nullptr;
@@ -129,11 +161,27 @@ GlyphBitmap FontEngine::rasterize(uint32_t cp, int px, bool bold) {
 #ifdef HAVE_FREETYPE
     if (ft_face_) {
         FT_Face face = static_cast<FT_Face>(ft_face_);
-        if (current_px_ != px) {
+        FT_UInt gidx = FT_Get_Char_Index(face, cp);
+        bool using_fallback = false;
+        if (gidx == 0) {
+            for (void* fb_ptr : ft_fallbacks_) {
+                FT_Face fb = static_cast<FT_Face>(fb_ptr);
+                FT_UInt fidx = FT_Get_Char_Index(fb, cp);
+                if (fidx != 0) {
+                    face = fb;
+                    gidx = fidx;
+                    using_fallback = true;
+                    break;
+                }
+            }
+        }
+        if (using_fallback) {
+            FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
+        } else if (current_px_ != px) {
             FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px));
             current_px_ = px;
         }
-        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL) == 0) {
+        if (FT_Load_Glyph(face, gidx, FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL) == 0) {
             if (bold) {
                 FT_GlyphSlot_Embolden(face->glyph);
             }

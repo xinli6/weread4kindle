@@ -66,6 +66,7 @@ private:
 #ifdef HAVE_FREETYPE
     void* ft_lib_ = nullptr;
     void* ft_face_ = nullptr;
+    std::vector<void*> ft_fallbacks_;
     int current_px_ = 0;
 #endif
     std::string loaded_path_;
