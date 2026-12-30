@@ -8,6 +8,7 @@
 #include "render/paginator.hpp"
 #include "ui/pinyin_engine.hpp"
 #include "weread/api.hpp"
+#include "weread/dict_service.hpp"
 #include "weread/download_manager.hpp"
 #include "weread/sync.hpp"
 #include <set>
@@ -24,7 +25,7 @@ enum class ReaderAction {
 
 class ReaderView {
 public:
-    ReaderView(WeReadApi& api, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
+    ReaderView(WeReadApi& api, DictService& dict, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
                PinyinEngine& pinyin, AppConfig& cfg, Display& display, Input& input);
     ~ReaderView();
 
@@ -47,6 +48,8 @@ private:
         BookSearch,    // In-book full-text instant search
         WriteThought,  // Compose & publish personal thought on selected passage
         NoteDetail,    // Popover card viewing a tapped highlight / thought in-text
+        DictPopup,     // Half-screen offline StarDict + online fallback dictionary card
+        DictManager,   // Full-screen free open-source StarDict downloader & local dict manager
         BookDetail,    // Book synopsis & metadata card (opened by tapping top-bar title)
         ImageViewer    // Full-screen illustration lightbox with 90° rotation
     };
@@ -67,8 +70,14 @@ private:
     void render_toc_overlay(Canvas& canvas);
     void render_book_search(Canvas& canvas);
     void render_write_thought(Canvas& canvas);
+    void render_dict_popup(Canvas& canvas);
+    void render_dict_manager(Canvas& canvas);
     void render_book_detail(Canvas& canvas);
     void render_image_viewer(Canvas& canvas);
+    void open_dict_lookup(const std::string& word);
+    void open_dict_manager();
+    void run_dict_download(Canvas& canvas, int catalog_idx);
+    void rebuild_dict_lines();
     void open_book_detail();
 
     // Write Thought composer helpers
@@ -78,10 +87,13 @@ private:
 
     // In-book search helpers
     void open_book_search();
+    void load_bs_history();
+    void save_bs_history() const;
+    void record_bs_history(const std::string& q);
     void update_bs_pinyin();
     void run_book_search(bool hide_kb);
     void handle_bs_keyboard_tap(int x, int y);
-    void jump_to_search_hit(const BookSearchHit& hit);
+    void jump_to_search_hit(const BookSearchHit& hit, int hit_idx = -1, bool preserve_jump_back = false);
     void load_book_notes(bool force_reload = false);
     void sort_book_notes();
     void jump_to_note(const BookNoteItem& note);
@@ -120,6 +132,7 @@ private:
     void jump_toc_to_current();
 
     WeReadApi& api_;
+    DictService& dict_;
     DownloadManager& download_mgr_;
     SyncService& sync_;
     FontEngine& font_;
@@ -180,7 +193,25 @@ private:
     bool bs_kb_visible_ = true;
     std::vector<BookSearchHit> bs_hits_;
     int bs_page_ = 0;
+    int bs_active_hit_idx_ = -1;
+    std::string bs_highlight_query_;
     std::string bs_status_;
+    std::vector<std::string> bs_history_;
+    bool bs_history_loaded_ = false;
+    struct HistoryChip {
+        int x = 0, y = 0, w = 0, h = 0;
+        std::string text;
+    };
+    mutable std::vector<HistoryChip> bs_history_chips_;
+
+    // Half-screen dictionary lookup & open-source dict manager state
+    std::string dict_query_;
+    std::vector<DictEntryResult> dict_results_;
+    int dict_tab_idx_ = 0;
+    int dict_page_ = 0;
+    std::vector<std::string> dict_wrapped_lines_;
+    std::vector<DictCatalogItem> dict_catalog_;
+    int pending_dict_download_idx_ = -1;
 
     // Jump-back state (return to previous page after in-book search or TOC jump)
     bool has_jump_back_ = false;

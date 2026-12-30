@@ -21,6 +21,7 @@ set(CORE_SOURCES
     src/weread/http_client.cpp
     src/weread/auth.cpp
     src/weread/api.cpp
+    src/weread/dict_service.cpp
     src/weread/download_manager.cpp
     src/weread/sync.cpp
     src/ui/app.cpp

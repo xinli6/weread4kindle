@@ -6,9 +6,14 @@
 #include "render/qrcode.hpp"
 #include "ui/pinyin_engine.hpp"
 #include "weread/crypto.hpp"
+#include "weread/dict_service.hpp"
 #include "weread/http_client.hpp"
 #include "weread/sync.hpp"
+#include <algorithm>
 #include <cassert>
+#include <cstdio>
+#include <fstream>
+#include <sys/stat.h>
 #include <iostream>
 #include <string>
 
@@ -156,6 +161,83 @@ int main() {
 
         py.query("fcr", seg, cands, 10);
         EXPECT(!cands.empty());
+    }
+
+    // 8. StarDict on-disk binary search with 0x00-containing metadata & UTF-8 headwords
+    {
+        ::mkdir("/tmp/weread4kindle_dict_test", 0755);
+        ::mkdir("/tmp/weread4kindle_dict_test/dict", 0755);
+        std::vector<std::pair<std::string, std::string>> entries;
+        for (int i = 0; i < 600; ++i) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "word_%04d", i);
+            entries.push_back({buf, std::string("Definition for ") + buf});
+        }
+        entries.push_back({"apple", "n. 苹果"});
+        entries.push_back({"running", "adj. 奔跑的"});
+        entries.push_back({"run", "v. 跑"});
+        entries.push_back({"一", "数词：最小的正整数"});
+        entries.push_back({"啤酒", "一种以麦芽、啤酒花酿造的酒"});
+        entries.push_back({"经济", "社会物质生产和再生产活动"});
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+
+        std::ofstream df("/tmp/weread4kindle_dict_test/dict/test.dict", std::ios::binary);
+        std::ofstream xf("/tmp/weread4kindle_dict_test/dict/test.idx", std::ios::binary);
+        uint32_t offset = 0;
+        for (const auto& kv : entries) {
+            uint32_t len = static_cast<uint32_t>(kv.second.size());
+            df.write(kv.second.data(), len);
+            xf.write(kv.first.data(), kv.first.size());
+            char nul = 0;
+            xf.write(&nul, 1);
+            unsigned char meta[8] = {
+                static_cast<unsigned char>((offset >> 24) & 0xFF),
+                static_cast<unsigned char>((offset >> 16) & 0xFF),
+                static_cast<unsigned char>((offset >> 8) & 0xFF),
+                static_cast<unsigned char>(offset & 0xFF),
+                static_cast<unsigned char>((len >> 24) & 0xFF),
+                static_cast<unsigned char>((len >> 16) & 0xFF),
+                static_cast<unsigned char>((len >> 8) & 0xFF),
+                static_cast<unsigned char>(len & 0xFF),
+            };
+            xf.write(reinterpret_cast<char*>(meta), 8);
+            offset += len;
+        }
+        df.close();
+        xf.close();
+        struct stat st{};
+        ::stat("/tmp/weread4kindle_dict_test/dict/test.idx", &st);
+        std::ofstream ifo("/tmp/weread4kindle_dict_test/dict/test.ifo");
+        ifo << "StarDict's dict ifo file\nversion=3.0.0\nbookname=TestDict\n"
+            << "wordcount=" << entries.size() << "\nidxfilesize=" << st.st_size
+            << "\nsametypesequence=m\n";
+        ifo.close();
+
+        wr::AppConfig cfg;
+        cfg.data_dir = "/tmp/weread4kindle_dict_test";
+        wr::HttpClient http;
+        wr::DictService dict(http, cfg);
+        dict.reload_local_dicts();
+        EXPECT(dict.local_dict_count() >= 1);
+
+        auto r1 = dict.lookup("啤酒");
+        EXPECT(!r1.empty());
+        EXPECT(!r1[0].from_online);
+        EXPECT(r1[0].definition.find("麦芽") != std::string::npos);
+
+        auto r2 = dict.lookup("word_0347");
+        EXPECT(!r2.empty());
+        EXPECT(r2[0].definition == "Definition for word_0347");
+
+        auto r3 = dict.lookup("apples");
+        EXPECT(!r3.empty());
+        EXPECT(r3[0].headword == "apple");
+
+        auto r4 = dict.lookup("一");
+        EXPECT(!r4.empty());
+        EXPECT(r4[0].definition.find("正整数") != std::string::npos);
     }
 
     std::cout << "ALL UNIT TESTS PASSED!\n";

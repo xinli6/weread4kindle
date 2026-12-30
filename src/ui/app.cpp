@@ -33,6 +33,7 @@ int App::run() {
 
     auth_ = std::make_unique<AuthService>(http_, cfg_);
     api_ = std::make_unique<WeReadApi>(http_, cfg_);
+    dict_ = std::make_unique<DictService>(http_, cfg_);
     download_mgr_ = std::make_unique<DownloadManager>(*api_);
     sync_ = std::make_unique<SyncService>(http_, cfg_);
 
@@ -40,7 +41,7 @@ int App::run() {
     shelf_view_ = std::make_unique<ShelfView>(*api_, *download_mgr_, font_);
     search_view_ = std::make_unique<SearchView>(*api_, font_, pinyin_);
     profile_view_ = std::make_unique<ProfileView>(*api_, *sync_, font_, cfg_);
-    reader_view_ = std::make_unique<ReaderView>(*api_, *download_mgr_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
+    reader_view_ = std::make_unique<ReaderView>(*api_, *dict_, *download_mgr_, *sync_, font_, pinyin_, cfg_, *display_, *input_);
 
     // Restore session or enter QR login (prefer cached shelf for instant startup!)
     if (auth_->restore_session()) {

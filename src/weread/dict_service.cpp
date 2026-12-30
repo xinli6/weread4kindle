@@ -1,0 +1,946 @@
+#include "weread/dict_service.hpp"
+#include "core/json.hpp"
+#include "core/log.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+namespace wr {
+
+namespace {
+
+bool file_exists_nonempty(const std::string& p, int64_t* out_size = nullptr) {
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    if (out_size) *out_size = static_cast<int64_t>(st.st_size);
+    return true;
+}
+
+std::string trim_str(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+// StarDict 2.4.2 / 3.0.0 canonical index comparison:
+// ASCII case-insensitive primary compare, exact byte compare as tie-breaker.
+int stardict_strcmp(const char* s1, const char* s2) {
+    const unsigned char* a = reinterpret_cast<const unsigned char*>(s1);
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(s2);
+    int first_diff = 0;
+    while (*a && *b) {
+        unsigned char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<unsigned char>(*a + 32) : *a;
+        unsigned char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<unsigned char>(*b + 32) : *b;
+        if (ca != cb) return static_cast<int>(ca) - static_cast<int>(cb);
+        if (first_diff == 0 && *a != *b) first_diff = static_cast<int>(*a) - static_cast<int>(*b);
+        ++a;
+        ++b;
+    }
+    if (*a != *b) return static_cast<int>(*a) - static_cast<int>(*b);
+    return first_diff;
+}
+
+// Strip HTML tags & decode basic entities for HTML-formatted StarDict entries (e.g. HanYuDaCiDian)
+std::string clean_dict_definition(const std::string& raw, bool is_html) {
+    std::string s;
+    s.reserve(raw.size());
+    if (!is_html) {
+        for (char c : raw) {
+            if (c != '\r') s.push_back(c);
+        }
+        return trim_str(s);
+    }
+
+    bool in_tag = false;
+    bool skip_style = false;
+    std::string tag;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '<') {
+            in_tag = true;
+            tag.clear();
+            continue;
+        }
+        if (in_tag) {
+            if (c == '>') {
+                in_tag = false;
+                std::string tlow;
+                for (char tc : tag) {
+                    if (tc == ' ' || tc == '\t' || tc == '\n' || (tc == '/' && !tlow.empty())) break;
+                    tlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(tc))));
+                }
+                if (tlow == "style" || tlow == "script") skip_style = true;
+                else if (tlow == "/style" || tlow == "/script") skip_style = false;
+                else if (!skip_style && (tlow == "br" || tlow == "p" || tlow == "/p" ||
+                                         tlow == "div" || tlow == "/div" || tlow == "li" ||
+                                         tlow == "/h1" || tlow == "/h2" || tlow == "/h3")) {
+                    if (!s.empty() && s.back() != '\n') s.push_back('\n');
+                }
+            } else {
+                tag.push_back(c);
+            }
+            continue;
+        }
+        if (skip_style || c == '\r') continue;
+        s.push_back(c);
+    }
+
+    // Basic HTML entity decode
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (s.compare(i, 4, "&lt;") == 0)   { out.push_back('<'); i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0)   { out.push_back('>'); i += 3; continue; }
+            if (s.compare(i, 5, "&amp;") == 0)  { out.push_back('&'); i += 4; continue; }
+            if (s.compare(i, 6, "&nbsp;") == 0) { out.push_back(' '); i += 5; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
+        }
+        out.push_back(s[i]);
+    }
+
+    // Collapse >2 consecutive blank lines
+    std::string compact;
+    compact.reserve(out.size());
+    int nl_run = 0;
+    for (char c : out) {
+        if (c == '\n') {
+            if (++nl_run <= 2) compact.push_back(c);
+        } else {
+            nl_run = 0;
+            compact.push_back(c);
+        }
+    }
+    return trim_str(compact);
+}
+
+std::string url_encode(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", c);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+std::string strip_punctuation(const std::string& raw) {
+    std::string s = trim_str(raw);
+    auto is_trim_punct = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+               c == '.' || c == ',' || c == ';' || c == ':' ||
+               c == '!' || c == '?' || c == '"' || c == '\'' ||
+               c == '(' || c == ')' || c == '[' || c == ']';
+    };
+    while (!s.empty() && is_trim_punct(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && is_trim_punct(static_cast<unsigned char>(s.back()))) s.pop_back();
+    // Strip common UTF-8 Chinese punctuation at edges
+    const char* cn_punct[] = {"，","。","、","；","：","？","！","“","”","‘","’","（","）","《","》","「","」","『","』","—","…","　"};
+    bool changed = true;
+    while (changed && !s.empty()) {
+        changed = false;
+        for (const char* p : cn_punct) {
+            size_t plen = std::strlen(p);
+            if (s.size() >= plen && s.compare(0, plen, p) == 0) {
+                s.erase(0, plen);
+                changed = true;
+            }
+            if (s.size() >= plen && s.compare(s.size() - plen, plen, p) == 0) {
+                s.erase(s.size() - plen, plen);
+                changed = true;
+            }
+        }
+    }
+    return trim_str(s);
+}
+
+bool is_ascii_word(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+uint16_t rd_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t rd_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suf) {
+    if (s.size() < suf.size()) return false;
+    size_t off = s.size() - suf.size();
+    for (size_t i = 0; i < suf.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suf[i]))) return false;
+    }
+    return true;
+}
+
+bool is_stardict_asset(const std::string& name) {
+    return ends_with_ci(name, ".ifo") || ends_with_ci(name, ".idx") ||
+           ends_with_ci(name, ".dict") || ends_with_ci(name, ".dict.dz") ||
+           ends_with_ci(name, ".syn");
+}
+
+bool dir_has_ifo(const std::string& dir_path) {
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return false;
+    bool found = false;
+    while (struct dirent* ent = ::readdir(dir)) {
+        std::string n(ent->d_name);
+        if (n.size() > 4 && ends_with_ci(n, ".ifo")) { found = true; break; }
+    }
+    ::closedir(dir);
+    return found;
+}
+
+// Fast RFC1952 dictzip random-access reader ("RA" extra field).
+// Decompresses only the 1-2 chunks covering [offset, offset + length) in < 2ms.
+bool read_dictzip_ra(const std::string& path, uint64_t offset, uint32_t length, std::string& out_raw) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+
+    uint8_t hdr[10];
+    if (std::fread(hdr, 1, 10, fp) != 10 || hdr[0] != 0x1F || hdr[1] != 0x8B || hdr[2] != 8) {
+        std::fclose(fp);
+        return false;
+    }
+    uint8_t flg = hdr[3];
+    if (!(flg & 0x04)) { std::fclose(fp); return false; } // No FEXTRA -> not dictzip
+
+    uint8_t xlen_b[2];
+    if (std::fread(xlen_b, 1, 2, fp) != 2) { std::fclose(fp); return false; }
+    uint16_t xlen = rd_le16(xlen_b);
+    std::vector<uint8_t> extra(xlen);
+    if (std::fread(extra.data(), 1, xlen, fp) != xlen) { std::fclose(fp); return false; }
+
+    // Parse FEXTRA subfields to find "RA"
+    uint16_t chlen = 0, chcnt = 0;
+    std::vector<uint16_t> chunks;
+    size_t ep = 0;
+    while (ep + 4 <= extra.size()) {
+        uint8_t si1 = extra[ep], si2 = extra[ep + 1];
+        uint16_t slen = rd_le16(extra.data() + ep + 2);
+        ep += 4;
+        if (ep + slen > extra.size()) break;
+        if (si1 == 'R' && si2 == 'A' && slen >= 6) {
+            uint16_t ver = rd_le16(extra.data() + ep);
+            if (ver == 1) {
+                chlen = rd_le16(extra.data() + ep + 2);
+                chcnt = rd_le16(extra.data() + ep + 4);
+                if (6 + static_cast<size_t>(chcnt) * 2 <= slen) {
+                    chunks.resize(chcnt);
+                    for (uint16_t i = 0; i < chcnt; ++i) {
+                        chunks[i] = rd_le16(extra.data() + ep + 6 + i * 2);
+                    }
+                }
+            }
+            break;
+        }
+        ep += slen;
+    }
+    if (chlen == 0 || chunks.empty()) { std::fclose(fp); return false; }
+
+    // Skip optional FNAME, FCOMMENT, FHCRC
+    auto skip_cstr = [&]() {
+        int c;
+        while ((c = std::fgetc(fp)) != EOF && c != 0) {}
+    };
+    if (flg & 0x08) skip_cstr();
+    if (flg & 0x10) skip_cstr();
+    if (flg & 0x02) std::fseek(fp, 2, SEEK_CUR);
+
+    int64_t data_start = std::ftell(fp);
+    if (data_start < 0) { std::fclose(fp); return false; }
+
+    uint64_t first_chunk = offset / chlen;
+    uint64_t last_chunk = (offset + length - 1) / chlen;
+    if (first_chunk >= chunks.size()) { std::fclose(fp); return false; }
+    if (last_chunk >= chunks.size()) last_chunk = chunks.size() - 1;
+
+    int64_t comp_off = data_start;
+    for (uint64_t i = 0; i < first_chunk; ++i) comp_off += chunks[i];
+    size_t comp_len = 0;
+    for (uint64_t i = first_chunk; i <= last_chunk; ++i) comp_len += chunks[i];
+
+    std::vector<uint8_t> comp(comp_len);
+    if (std::fseek(fp, static_cast<long>(comp_off), SEEK_SET) != 0 ||
+        std::fread(comp.data(), 1, comp_len, fp) != comp_len) {
+        std::fclose(fp);
+        return false;
+    }
+    std::fclose(fp);
+
+    z_stream zs{};
+    if (::inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+    zs.next_in = comp.data();
+    zs.avail_in = static_cast<uInt>(comp.size());
+
+    size_t expected_uncomp = static_cast<size_t>((last_chunk - first_chunk + 1) * chlen);
+    std::string uncomp(expected_uncomp, '\0');
+    zs.next_out = reinterpret_cast<Bytef*>(&uncomp[0]);
+    zs.avail_out = static_cast<uInt>(uncomp.size());
+
+    int ret = ::inflate(&zs, Z_SYNC_FLUSH);
+    size_t got_total = uncomp.size() - zs.avail_out;
+    ::inflateEnd(&zs);
+    if (ret != Z_OK && ret != Z_STREAM_END && got_total == 0) return false;
+
+    size_t slice_off = static_cast<size_t>(offset - first_chunk * chlen);
+    if (slice_off >= got_total) return false;
+    size_t slice_len = std::min<size_t>(length, got_total - slice_off);
+    out_raw.assign(uncomp.data() + slice_off, slice_len);
+    return !out_raw.empty();
+}
+
+// Low-RAM streaming ZIP extractor: extracts all StarDict files (.ifo/.idx/.dict/.dict.dz/.syn)
+// into dest_dir using 64KB chunk buffers (handles 67MB+ ECDICT smoothly on 512MB Kindle!).
+bool extract_stardict_zip(const std::string& zip_path, const std::string& dest_dir, std::string* err) {
+    FILE* fp = std::fopen(zip_path.c_str(), "rb");
+    if (!fp) { if (err) *err = "无法打开词典压缩包"; return false; }
+
+    std::fseek(fp, 0, SEEK_END);
+    long file_size = std::ftell(fp);
+    if (file_size < 22) { std::fclose(fp); if (err) *err = "压缩包损坏"; return false; }
+
+    long search_len = std::min<long>(file_size, 65557);
+    std::vector<uint8_t> tail(static_cast<size_t>(search_len));
+    std::fseek(fp, file_size - search_len, SEEK_SET);
+    if (std::fread(tail.data(), 1, tail.size(), fp) != tail.size()) {
+        std::fclose(fp);
+        if (err) *err = "读取压缩包失败";
+        return false;
+    }
+
+    long eocd_pos = -1;
+    for (long i = search_len - 22; i >= 0; --i) {
+        if (rd_le32(tail.data() + i) == 0x06054b50u) { eocd_pos = i; break; }
+    }
+    if (eocd_pos < 0) { std::fclose(fp); if (err) *err = "无效 ZIP 文件"; return false; }
+
+    uint16_t num_entries = rd_le16(tail.data() + eocd_pos + 10);
+    uint32_t cd_size = rd_le32(tail.data() + eocd_pos + 12);
+    uint32_t cd_offset = rd_le32(tail.data() + eocd_pos + 16);
+
+    std::vector<uint8_t> cd(cd_size);
+    std::fseek(fp, static_cast<long>(cd_offset), SEEK_SET);
+    if (std::fread(cd.data(), 1, cd.size(), fp) != cd.size()) {
+        std::fclose(fp);
+        if (err) *err = "读取 ZIP 目录失败";
+        return false;
+    }
+
+    ::mkdir(dest_dir.c_str(), 0755);
+    int extracted = 0;
+    bool has_ifo = false;
+
+    std::vector<uint8_t> in_buf(65536);
+    std::vector<uint8_t> out_buf(65536);
+
+    size_t pos = 0;
+    for (uint16_t i = 0; i < num_entries && pos + 46 <= cd.size(); ++i) {
+        if (rd_le32(cd.data() + pos) != 0x02014b50u) break;
+        uint16_t method = rd_le16(cd.data() + pos + 10);
+        uint32_t comp_size = rd_le32(cd.data() + pos + 20);
+        uint16_t name_len = rd_le16(cd.data() + pos + 28);
+        uint16_t extra_len = rd_le16(cd.data() + pos + 30);
+        uint16_t comment_len = rd_le16(cd.data() + pos + 32);
+        uint32_t local_off = rd_le32(cd.data() + pos + 42);
+        std::string fname;
+        if (pos + 46 + name_len <= cd.size()) {
+            fname.assign(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if (fname.empty() || fname.back() == '/' || fname.find("__MACOSX") != std::string::npos) continue;
+        if (!is_stardict_asset(fname)) continue;
+
+        size_t sl = fname.find_last_of("/\\");
+        std::string base_name = (sl == std::string::npos) ? fname : fname.substr(sl + 1);
+        if (base_name.empty() || base_name[0] == '.') continue;
+
+        uint8_t lhdr[30];
+        if (std::fseek(fp, static_cast<long>(local_off), SEEK_SET) != 0 ||
+            std::fread(lhdr, 1, 30, fp) != 30 || rd_le32(lhdr) != 0x04034b50u) {
+            continue;
+        }
+        uint16_t l_name_len = rd_le16(lhdr + 26);
+        uint16_t l_extra_len = rd_le16(lhdr + 28);
+        if (std::fseek(fp, static_cast<long>(local_off) + 30 + l_name_len + l_extra_len, SEEK_SET) != 0) {
+            continue;
+        }
+
+        std::string out_path = dest_dir + "/" + base_name;
+        FILE* out = std::fopen(out_path.c_str(), "wb");
+        if (!out) { std::fclose(fp); if (err) *err = "写入词典文件失败"; return false; }
+
+        bool ok_entry = true;
+        if (method == 0) {
+            uint32_t rem = comp_size;
+            while (rem > 0) {
+                size_t chunk = std::min<size_t>(rem, in_buf.size());
+                size_t got = std::fread(in_buf.data(), 1, chunk, fp);
+                if (got == 0 || std::fwrite(in_buf.data(), 1, got, out) != got) {
+                    ok_entry = false;
+                    break;
+                }
+                rem -= static_cast<uint32_t>(got);
+            }
+        } else if (method == 8) {
+            z_stream zs{};
+            if (::inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                ok_entry = false;
+            } else {
+                uint32_t rem = comp_size;
+                int ret = Z_OK;
+                while (rem > 0 && ret != Z_STREAM_END) {
+                    size_t chunk = std::min<size_t>(rem, in_buf.size());
+                    size_t got = std::fread(in_buf.data(), 1, chunk, fp);
+                    if (got == 0) { ok_entry = false; break; }
+                    rem -= static_cast<uint32_t>(got);
+                    zs.next_in = in_buf.data();
+                    zs.avail_in = static_cast<uInt>(got);
+                    do {
+                        zs.next_out = out_buf.data();
+                        zs.avail_out = static_cast<uInt>(out_buf.size());
+                        ret = ::inflate(&zs, Z_NO_FLUSH);
+                        if (ret != Z_OK && ret != Z_STREAM_END) { ok_entry = false; break; }
+                        size_t have = out_buf.size() - zs.avail_out;
+                        if (have > 0 && std::fwrite(out_buf.data(), 1, have, out) != have) {
+                            ok_entry = false;
+                            break;
+                        }
+                    } while (zs.avail_out == 0 && ok_entry);
+                    if (!ok_entry) break;
+                }
+                ::inflateEnd(&zs);
+            }
+        } else {
+            ok_entry = false;
+        }
+        std::fclose(out);
+        if (!ok_entry) {
+            std::remove(out_path.c_str());
+            std::fclose(fp);
+            if (err) *err = "解压词典失败: " + base_name;
+            return false;
+        }
+        ++extracted;
+        if (ends_with_ci(base_name, ".ifo")) has_ifo = true;
+    }
+
+    std::fclose(fp);
+    if (extracted == 0 || !has_ifo) {
+        if (err) *err = "压缩包内未找到 StarDict 词典文件";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+DictService::DictService(HttpClient& http, const AppConfig& cfg)
+    : http_(http), cfg_(cfg) {}
+
+void DictService::reload_local_dicts() {
+    dicts_.clear();
+    scanned_ = true;
+    // Priority 1: app's own dictionary folder (works without KOReader!)
+    scan_dir(cfg_.data_dir + "/dict", 0);
+    // Priority 2: automatically share KOReader's dictionaries if installed on the same Kindle
+    scan_dir("/mnt/us/koreader/data/dict", 0);
+    log_info("DictService", "Loaded " + std::to_string(dicts_.size()) + " local StarDict dictionaries");
+}
+
+void DictService::scan_dir(const std::string& dir_path, int depth) {
+    if (depth > 3) return;
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return;
+    std::vector<std::string> subdirs;
+    std::vector<std::string> ifos;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string full = dir_path + "/" + ent->d_name;
+        struct stat st{};
+        if (::stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            subdirs.push_back(full);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t len = full.size();
+            if (len > 4 && full.compare(len - 4, 4, ".ifo") == 0) {
+                ifos.push_back(full);
+            }
+        }
+    }
+    ::closedir(dir);
+
+    std::sort(ifos.begin(), ifos.end());
+    std::sort(subdirs.begin(), subdirs.end());
+    for (const auto& f : ifos) load_ifo(f);
+    for (const auto& sub : subdirs) scan_dir(sub, depth + 1);
+}
+
+bool DictService::load_ifo(const std::string& ifo_path) {
+    std::ifstream ifs(ifo_path);
+    if (!ifs.is_open()) return false;
+    std::string first_line;
+    if (!std::getline(ifs, first_line) || first_line.find("StarDict") == std::string::npos) {
+        return false;
+    }
+
+    StarDictInfo info;
+    std::string base = ifo_path.substr(0, ifo_path.size() - 4);
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "bookname") info.bookname = trim_str(v);
+        else if (k == "idxoffsetbits" && v == "64") info.is_64bit_idx = true;
+        else if (k == "sametypesequence" && !v.empty()) info.same_type_seq = v[0];
+    }
+
+    if (!file_exists_nonempty(base + ".idx", &info.idx_file_size)) {
+        return false;
+    }
+    info.idx_path = base + ".idx";
+
+    if (file_exists_nonempty(base + ".dict", &info.dict_file_size)) {
+        info.dict_path = base + ".dict";
+        info.is_dictzip = false;
+    } else if (file_exists_nonempty(base + ".dict.dz", &info.dict_file_size)) {
+        info.dict_path = base + ".dict.dz";
+        info.is_dictzip = true;
+    } else {
+        return false;
+    }
+
+    if (info.bookname.empty()) {
+        size_t sl = base.rfind('/');
+        info.bookname = (sl == std::string::npos) ? base : base.substr(sl + 1);
+    }
+
+    // Avoid duplicate dictionary if user copied same dict into both directories
+    for (const auto& existing : dicts_) {
+        if (existing.bookname == info.bookname) return false;
+    }
+
+    log_info("DictService", "Registered StarDict: " + info.bookname +
+                            " (idx=" + std::to_string(info.idx_file_size / 1024) + "KB)");
+    dicts_.push_back(std::move(info));
+    return true;
+}
+
+bool DictService::query_stardict(const StarDictInfo& d, const std::string& word, std::string& out_def) const {
+    if (word.empty() || d.idx_file_size <= 0) return false;
+    FILE* fp = std::fopen(d.idx_path.c_str(), "rb");
+    if (!fp) return false;
+
+    const int meta_bytes = d.is_64bit_idx ? 12 : 8;
+    const int64_t fsize = d.idx_file_size;
+
+    // Helper: starting at an arbitrary byte position pos in .idx, find the start of the
+    // entry at or immediately after pos, and read (key, offset, length, next_entry_pos).
+    auto read_entry_at = [&](int64_t start_pos, std::string& key, uint64_t& off, uint32_t& len, int64_t& next_pos) -> bool {
+        if (start_pos < 0 || start_pos >= fsize) return false;
+        if (std::fseek(fp, static_cast<long>(start_pos), SEEK_SET) != 0) return false;
+        char buf[512];
+        size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        if (n == 0) return false;
+        size_t nul = 0;
+        while (nul < n && buf[nul] != '\0') ++nul;
+        if (nul >= n || nul + 1 + static_cast<size_t>(meta_bytes) > n) return false;
+        key.assign(buf, nul);
+        const unsigned char* m = reinterpret_cast<const unsigned char*>(buf + nul + 1);
+        if (d.is_64bit_idx) {
+            off = (static_cast<uint64_t>(m[0]) << 56) | (static_cast<uint64_t>(m[1]) << 48) |
+                  (static_cast<uint64_t>(m[2]) << 40) | (static_cast<uint64_t>(m[3]) << 32) |
+                  (static_cast<uint64_t>(m[4]) << 24) | (static_cast<uint64_t>(m[5]) << 16) |
+                  (static_cast<uint64_t>(m[6]) << 8)  | static_cast<uint64_t>(m[7]);
+            len = (static_cast<uint32_t>(m[8]) << 24) | (static_cast<uint32_t>(m[9]) << 16) |
+                  (static_cast<uint32_t>(m[10]) << 8) | static_cast<uint32_t>(m[11]);
+        } else {
+            off = (static_cast<uint64_t>(m[0]) << 24) | (static_cast<uint64_t>(m[1]) << 16) |
+                  (static_cast<uint64_t>(m[2]) << 8)  | static_cast<uint64_t>(m[3]);
+            len = (static_cast<uint32_t>(m[4]) << 24) | (static_cast<uint32_t>(m[5]) << 16) |
+                  (static_cast<uint32_t>(m[6]) << 8)  | static_cast<uint32_t>(m[7]);
+        }
+        next_pos = start_pos + static_cast<int64_t>(nul + 1 + meta_bytes);
+        return true;
+    };
+
+    auto is_valid_utf8_word = [](const unsigned char* s, size_t len) -> bool {
+        if (len == 0 || len > 255) return false;
+        size_t i = 0;
+        while (i < len) {
+            unsigned char c = s[i];
+            if (c < 0x20 || c == 0x7F) return false;
+            if (c < 0x80) {
+                ++i;
+            } else if ((c & 0xE0) == 0xC0) {
+                if (i + 1 >= len || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
+                i += 2;
+            } else if ((c & 0xF0) == 0xE0) {
+                if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if ((c & 0xF8) == 0xF0) {
+                if (i + 3 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 ||
+                    (s[i + 3] & 0xC0) != 0x80 || c > 0xF4) return false;
+                i += 4;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto parse_in_buf = [&](const unsigned char* buf, size_t n, size_t pos_in_buf,
+                            std::string& key, uint64_t& off, uint32_t& len, size_t& next_in_buf) -> bool {
+        if (pos_in_buf >= n) return false;
+        size_t nul = pos_in_buf;
+        while (nul < n && buf[nul] != 0) ++nul;
+        if (nul == pos_in_buf || nul >= n || nul + 1 + static_cast<size_t>(meta_bytes) > n) return false;
+        if (!is_valid_utf8_word(buf + pos_in_buf, nul - pos_in_buf)) return false;
+        const unsigned char* m = buf + nul + 1;
+        if (d.is_64bit_idx) {
+            off = (static_cast<uint64_t>(m[0]) << 56) | (static_cast<uint64_t>(m[1]) << 48) |
+                  (static_cast<uint64_t>(m[2]) << 40) | (static_cast<uint64_t>(m[3]) << 32) |
+                  (static_cast<uint64_t>(m[4]) << 24) | (static_cast<uint64_t>(m[5]) << 16) |
+                  (static_cast<uint64_t>(m[6]) << 8)  | static_cast<uint64_t>(m[7]);
+            len = (static_cast<uint32_t>(m[8]) << 24) | (static_cast<uint32_t>(m[9]) << 16) |
+                  (static_cast<uint32_t>(m[10]) << 8) | static_cast<uint32_t>(m[11]);
+        } else {
+            off = (static_cast<uint64_t>(m[0]) << 24) | (static_cast<uint64_t>(m[1]) << 16) |
+                  (static_cast<uint64_t>(m[2]) << 8)  | static_cast<uint64_t>(m[3]);
+            len = (static_cast<uint32_t>(m[4]) << 24) | (static_cast<uint32_t>(m[5]) << 16) |
+                  (static_cast<uint32_t>(m[6]) << 8)  | static_cast<uint32_t>(m[7]);
+        }
+        if (len == 0 || len > 4 * 1024 * 1024) return false;
+        if (!d.is_dictzip && d.dict_file_size > 0 &&
+            (off > static_cast<uint64_t>(d.dict_file_size) ||
+             off + len > static_cast<uint64_t>(d.dict_file_size))) {
+            return false;
+        }
+        key.assign(reinterpret_cast<const char*>(buf + pos_in_buf), nul - pos_in_buf);
+        next_in_buf = nul + 1 + static_cast<size_t>(meta_bytes);
+        return true;
+    };
+
+    // Align an arbitrary file offset to the next guaranteed valid entry boundary.
+    // Because the 8/12-byte binary offset+length metadata frequently contains 0x00 bytes,
+    // we validate a chain of 3 consecutive valid UTF-8 sorted entries so we NEVER misalign.
+    auto find_entry_after = [&](int64_t pos) -> int64_t {
+        if (pos <= 0) return 0;
+        if (pos >= fsize) return fsize;
+        if (std::fseek(fp, static_cast<long>(pos), SEEK_SET) != 0) return fsize;
+        unsigned char buf[1536];
+        size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        size_t limit = std::min<size_t>(n, 512);
+        for (size_t i = 0; i < limit; ++i) {
+            if (buf[i] != 0) continue;
+            size_t cand = i + 1 + static_cast<size_t>(meta_bytes);
+            if (cand >= n) break;
+            std::string k1, k2, k3;
+            uint64_t o1 = 0, o2 = 0, o3 = 0;
+            uint32_t l1 = 0, l2 = 0, l3 = 0;
+            size_t p1 = 0, p2 = 0, p3 = 0;
+            if (!parse_in_buf(buf, n, cand, k1, o1, l1, p1)) continue;
+            if (!parse_in_buf(buf, n, p1, k2, o2, l2, p2)) continue;
+            if (stardict_strcmp(k1.c_str(), k2.c_str()) > 0) continue;
+            if (!parse_in_buf(buf, n, p2, k3, o3, l3, p3)) continue;
+            if (stardict_strcmp(k2.c_str(), k3.c_str()) > 0) continue;
+            return pos + static_cast<int64_t>(cand);
+        }
+        return fsize;
+    };
+
+    int64_t lo = 0, hi = fsize;
+    uint64_t hit_off = 0;
+    uint32_t hit_len = 0;
+    bool found = false;
+
+    for (int iter = 0; iter < 48 && lo < hi; ++iter) {
+        int64_t mid = lo + (hi - lo) / 2;
+        int64_t entry_pos = (hi - lo <= 4096) ? hi : find_entry_after(mid);
+        if (entry_pos >= hi) {
+            // Exact linear scan of small [lo, hi) window (lo is always an exact entry boundary!)
+            int64_t cur = lo;
+            std::string k;
+            uint64_t o = 0;
+            uint32_t l = 0;
+            int64_t nxt = 0;
+            while (cur < hi && read_entry_at(cur, k, o, l, nxt)) {
+                int cmp = stardict_strcmp(k.c_str(), word.c_str());
+                if (cmp == 0) { hit_off = o; hit_len = l; found = true; break; }
+                if (cmp > 0) break;
+                cur = nxt;
+            }
+            break;
+        }
+        std::string k;
+        uint64_t o = 0;
+        uint32_t l = 0;
+        int64_t nxt = 0;
+        if (!read_entry_at(entry_pos, k, o, l, nxt)) break;
+        int cmp = stardict_strcmp(k.c_str(), word.c_str());
+        if (cmp == 0) {
+            hit_off = o;
+            hit_len = l;
+            found = true;
+            break;
+        } else if (cmp < 0) {
+            lo = nxt;
+        } else {
+            hi = entry_pos;
+        }
+    }
+
+    std::fclose(fp);
+    if (!found || hit_len == 0 || hit_len > 256 * 1024) return false;
+
+    std::string raw;
+    if (!read_dict_slice(d, hit_off, hit_len, raw)) return false;
+
+    bool is_html = (d.same_type_seq == 'h' || d.same_type_seq == 'x' ||
+                    raw.find("<br") != std::string::npos || raw.find("<div") != std::string::npos ||
+                    raw.find("<p>") != std::string::npos);
+    out_def = clean_dict_definition(raw, is_html);
+    return !out_def.empty();
+}
+
+bool DictService::read_dict_slice(const StarDictInfo& d, uint64_t offset, uint32_t length, std::string& out_raw) const {
+    out_raw.clear();
+    if (!d.is_dictzip) {
+        FILE* fp = std::fopen(d.dict_path.c_str(), "rb");
+        if (!fp) return false;
+        if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
+            std::fclose(fp);
+            return false;
+        }
+        out_raw.resize(length);
+        size_t got = std::fread(&out_raw[0], 1, length, fp);
+        std::fclose(fp);
+        out_raw.resize(got);
+        return got > 0;
+    }
+
+    // Prefer fast RFC1952 dictzip random-access chunk seek (< 2ms), fallback to gzseek
+    if (read_dictzip_ra(d.dict_path, offset, length, out_raw)) {
+        return true;
+    }
+
+    gzFile gf = ::gzopen(d.dict_path.c_str(), "rb");
+    if (!gf) return false;
+    if (::gzseek(gf, static_cast<z_off_t>(offset), SEEK_SET) < 0) {
+        ::gzclose(gf);
+        return false;
+    }
+    out_raw.resize(length);
+    int got = ::gzread(gf, &out_raw[0], length);
+    ::gzclose(gf);
+    if (got <= 0) { out_raw.clear(); return false; }
+    out_raw.resize(static_cast<size_t>(got));
+    return true;
+}
+
+std::vector<std::string> DictService::local_dict_names() const {
+    std::vector<std::string> out;
+    out.reserve(dicts_.size());
+    for (const auto& d : dicts_) out.push_back(d.bookname);
+    return out;
+}
+
+std::vector<DictCatalogItem> DictService::list_catalog() const {
+    std::string dict_root = cfg_.data_dir + "/dict";
+    std::vector<DictCatalogItem> items = {
+        {
+            "wiktionary_zh_hans",
+            "维基汉语词典 (简体·汉汉)",
+            "开源维基简体中文词典 · 拼音与现代汉语释义",
+            "https://www.reader-dict.com/file/zh/dict-zh-zh-hans-noetym.zip",
+            "wiktionary_zh_hans",
+            15702166,
+            false
+        },
+        {
+            "cc_cedict",
+            "CC-CEDICT (简繁汉英)",
+            "开源社区维护 · 12万+ 简繁中文词条与英译",
+            "https://github.com/liamsaliba/cc-cedict-stardict/releases/download/v1.2/cedict.zip",
+            "cc_cedict",
+            7024293,
+            false
+        },
+        {
+            "ecdict_28",
+            "ECDICT (开源英汉大词典)",
+            "MIT开源 · 77万+ 英汉词条/音标/词频/考纲",
+            "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-stardict-28.zip",
+            "ecdict_28",
+            70415834,
+            false
+        },
+        {
+            "wiktionary_en",
+            "维基英语词典 (英英)",
+            "开源维基英英词典 · 纯正英文原版释义",
+            "https://www.reader-dict.com/file/en/dict-en-en-noetym.zip",
+            "wiktionary_en",
+            52575043,
+            false
+        },
+    };
+    for (auto& it : items) {
+        it.installed = dir_has_ifo(dict_root + "/" + it.dir_name);
+    }
+    return items;
+}
+
+bool DictService::download_catalog_dict(const DictCatalogItem& item,
+                                        const HttpClient::ProgressCb& progress_cb,
+                                        std::string* err) {
+    if (item.url.empty() || item.dir_name.empty()) return false;
+    std::string dict_root = cfg_.data_dir + "/dict";
+    ::mkdir(dict_root.c_str(), 0755);
+
+    std::string zip_path = dict_root + "/" + item.dir_name + ".zip.tmp";
+    std::string dest_dir = dict_root + "/" + item.dir_name;
+
+    if (!http_.download_file(item.url, zip_path, progress_cb, err)) {
+        std::remove(zip_path.c_str());
+        return false;
+    }
+
+    bool ok = extract_stardict_zip(zip_path, dest_dir, err);
+    std::remove(zip_path.c_str());
+    if (ok) {
+        reload_local_dicts();
+        log_info("DictService", "Installed catalog dict: " + item.name + " -> " + dest_dir);
+    }
+    return ok;
+}
+
+bool DictService::remove_catalog_dict(const std::string& dir_name) {
+    if (dir_name.empty() || dir_name.find('/') != std::string::npos || dir_name == "." || dir_name == "..") {
+        return false;
+    }
+    std::string dest_dir = cfg_.data_dir + "/dict/" + dir_name;
+    DIR* dir = ::opendir(dest_dir.c_str());
+    if (!dir) return false;
+    while (struct dirent* ent = ::readdir(dir)) {
+        std::string n(ent->d_name);
+        if (n == "." || n == "..") continue;
+        std::string full = dest_dir + "/" + n;
+        std::remove(full.c_str());
+    }
+    ::closedir(dir);
+    ::rmdir(dest_dir.c_str());
+    reload_local_dicts();
+    return true;
+}
+
+bool DictService::lookup_online(const std::string& query, std::vector<DictEntryResult>& out) {
+    if (query.empty() || !http_.has_network_route()) return false;
+    std::string url = "https://dict.youdao.com/suggest?num=3&ver=3.0&doctype=json&cache=false&le=en&q=" +
+                      url_encode(query);
+    auto r = http_.get(url);
+    if (!r.ok() || r.body.empty()) return false;
+    Json j;
+    if (!Json::parse(r.body, j) || !j.is_object()) return false;
+    const Json& data = j["data"];
+    if (!data.is_object() || !data["entries"].is_array()) return false;
+
+    std::string combined;
+    for (const auto& item : data["entries"].as_array()) {
+        if (!item.is_object()) continue;
+        std::string ent = item["entry"].as_string();
+        std::string exp = item["explain"].as_string();
+        if (exp.empty()) continue;
+        if (!combined.empty()) combined += "\n\n";
+        combined += ent + "\n" + exp;
+    }
+    if (combined.empty()) return false;
+    DictEntryResult res;
+    res.dict_name = "在线词典(有道)";
+    res.headword = query;
+    res.definition = std::move(combined);
+    res.from_online = true;
+    out.push_back(std::move(res));
+    return true;
+}
+
+std::vector<DictEntryResult> DictService::lookup(const std::string& raw_query, bool force_online) {
+    if (!scanned_) reload_local_dicts();
+    std::vector<DictEntryResult> results;
+    std::string q = strip_punctuation(raw_query);
+    if (q.empty()) return results;
+
+    // Build candidate forms (exact, lowercase, and basic English stemming)
+    std::vector<std::string> candidates = {q};
+    if (is_ascii_word(q)) {
+        std::string low = q;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low != q) candidates.push_back(low);
+        if (low.size() > 4 && low.compare(low.size() - 3, 3, "ies") == 0) {
+            candidates.push_back(low.substr(0, low.size() - 3) + "y");
+        }
+        if (low.size() > 3 && low.compare(low.size() - 2, 2, "es") == 0) {
+            candidates.push_back(low.substr(0, low.size() - 2));
+        }
+        if (low.size() > 2 && low.back() == 's') {
+            candidates.push_back(low.substr(0, low.size() - 1));
+        }
+        if (low.size() > 4 && low.compare(low.size() - 2, 2, "ed") == 0) {
+            candidates.push_back(low.substr(0, low.size() - 2));
+            candidates.push_back(low.substr(0, low.size() - 1));
+        }
+        if (low.size() > 5 && low.compare(low.size() - 3, 3, "ing") == 0) {
+            candidates.push_back(low.substr(0, low.size() - 3));
+            candidates.push_back(low.substr(0, low.size() - 3) + "e");
+        }
+    }
+
+    for (const auto& d : dicts_) {
+        for (const auto& cand : candidates) {
+            std::string def;
+            if (query_stardict(d, cand, def)) {
+                DictEntryResult res;
+                res.dict_name = d.bookname;
+                res.headword = cand;
+                res.definition = std::move(def);
+                res.from_online = false;
+                results.push_back(std::move(res));
+                break;
+            }
+        }
+    }
+
+    if (results.empty() || force_online) {
+        lookup_online(q, results);
+    }
+    return results;
+}
+
+} // namespace wr

@@ -14,9 +14,9 @@
 
 namespace wr {
 
-ReaderView::ReaderView(WeReadApi& api, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
+ReaderView::ReaderView(WeReadApi& api, DictService& dict, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
                        PinyinEngine& pinyin, AppConfig& cfg, Display& display, Input& input)
-    : api_(api), download_mgr_(download_mgr), sync_(sync), font_(font), pinyin_(pinyin),
+    : api_(api), dict_(dict), download_mgr_(download_mgr), sync_(sync), font_(font), pinyin_(pinyin),
       cfg_(cfg), display_(display), input_(input) {}
 
 ReaderView::~ReaderView() = default;
@@ -47,7 +47,14 @@ bool ReaderView::open_book(const BookItem& book) {
     bs_hits_.clear();
     bs_status_.clear();
     bs_page_ = 0;
+    bs_active_hit_idx_ = -1;
+    bs_highlight_query_.clear();
     bs_kb_visible_ = true;
+    dict_query_.clear();
+    dict_results_.clear();
+    dict_tab_idx_ = 0;
+    dict_page_ = 0;
+    dict_wrapped_lines_.clear();
     has_jump_back_ = false;
     jump_back_chapter_ = 0;
     jump_back_page_ = 0;
@@ -1021,7 +1028,10 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         const int W = display_.width();
         const int H = display_.height();
         const int kb_top = H - 628;
-        int per_page = bs_kb_visible_ ? std::max(2, (kb_top - 126) / 148) : std::max(4, (H - 236) / 148);
+        const bool show_hist_bar = bs_kb_visible_ && !bs_history_.empty();
+        const int hist_top = kb_top - 64;
+        const int list_bottom = show_hist_bar ? hist_top : (bs_kb_visible_ ? kb_top : H - 118);
+        int per_page = std::max(2, (list_bottom - 126) / 148);
         int max_pages = std::max(1, static_cast<int>((bs_hits_.size() + per_page - 1) / per_page));
 
         if (ev.type == EventType::MenuToggle) {
@@ -1054,6 +1064,27 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 if (!bs_kb_visible_) { bs_kb_visible_ = true; dirty_ = true; }
                 return ReaderAction::None;
             }
+            // Search history quick-chip bar right above keyboard (hist_top .. kb_top)
+            if (show_hist_bar && ev.y >= hist_top && ev.y < kb_top) {
+                if (ev.x >= W - 116) {
+                    bs_history_.clear();
+                    bs_history_chips_.clear();
+                    save_bs_history();
+                    dirty_ = true;
+                    return ReaderAction::None;
+                }
+                for (const auto& chip : bs_history_chips_) {
+                    if (ev.x >= chip.x && ev.x <= chip.x + chip.w) {
+                        bs_query_ = chip.text;
+                        bs_raw_pinyin_.clear();
+                        bs_seg_pinyin_.clear();
+                        bs_candidates_.clear();
+                        run_book_search(true);
+                        return ReaderAction::None;
+                    }
+                }
+                return ReaderAction::None;
+            }
             // Keyboard area
             if (bs_kb_visible_ && ev.y >= kb_top) {
                 handle_bs_keyboard_tap(ev.x, ev.y);
@@ -1072,7 +1103,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 if (row >= 0 && row < per_page) {
                     size_t idx = static_cast<size_t>(bs_page_ * per_page + row);
                     if (idx < bs_hits_.size()) {
-                        jump_to_search_hit(bs_hits_[idx]);
+                        jump_to_search_hit(bs_hits_[idx], static_cast<int>(idx), false);
                         return ReaderAction::None;
                     }
                 }
@@ -1176,6 +1207,150 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
+    // ---- 5d. Half-Screen Dictionary Lookup Popup (anchored at H - 640, top half shows context!) ----
+    if (panel_ == PanelMode::DictPopup) {
+        const int W = display_.width();
+        const int H = display_.height();
+        const int top = H - 640;
+        const int lines_per_page = 9;
+        int max_pages = std::max(1, static_cast<int>((dict_wrapped_lines_.size() + lines_per_page - 1) / lines_per_page));
+
+        if (ev.type == EventType::MenuToggle || ev.type == EventType::Quit) {
+            panel_ = PanelMode::None;
+            dirty_ = true;
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
+            if (dict_page_ + 1 < max_pages) { ++dict_page_; dirty_ = true; }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
+            if (dict_page_ > 0) { --dict_page_; dirty_ = true; }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap) {
+            // Tap top half (outside popup) closes immediately
+            if (ev.y < top) {
+                panel_ = PanelMode::None;
+                dirty_ = true;
+                return ReaderAction::None;
+            }
+            // Top header bar of popup (top .. top + 84): right buttons [词典] [搜本书] [关闭]
+            if (ev.y < top + 84) {
+                if (ev.x >= W - 126) {
+                    panel_ = PanelMode::None;
+                    dirty_ = true;
+                } else if (ev.x >= W - 260 && !dict_query_.empty()) {
+                    std::string q = dict_query_;
+                    panel_ = PanelMode::None;
+                    open_book_search();
+                    bs_query_ = q;
+                    run_book_search(true);
+                } else if (ev.x >= W - 372) {
+                    open_dict_manager();
+                }
+                return ReaderAction::None;
+            }
+            // Dictionary switcher tabs + optional [+在线] button (top + 84 .. top + 148)
+            if (ev.y < top + 148) {
+                bool has_online = false;
+                for (const auto& r : dict_results_) {
+                    if (r.from_online) { has_online = true; break; }
+                }
+                if (!has_online && !dict_query_.empty() && ev.x >= W - 176) {
+                    // Append online Youdao lookup alongside local dict results
+                    auto all_res = dict_.lookup(dict_query_, true);
+                    if (!all_res.empty()) {
+                        dict_results_ = std::move(all_res);
+                        // Switch directly to the newly added online tab
+                        for (int i = 0; i < static_cast<int>(dict_results_.size()); ++i) {
+                            if (dict_results_[static_cast<size_t>(i)].from_online) {
+                                dict_tab_idx_ = i;
+                                break;
+                            }
+                        }
+                        dict_page_ = 0;
+                        rebuild_dict_lines();
+                        dirty_ = true;
+                    }
+                    return ReaderAction::None;
+                }
+                if (dict_results_.size() > 1) {
+                    int n = static_cast<int>(std::min<size_t>(dict_results_.size(), 4));
+                    int avail_w = has_online ? (W - 80) : (W - 224);
+                    int tw = avail_w / std::max(1, n);
+                    int idx = std::clamp((ev.x - 40) / std::max(1, tw), 0, n - 1);
+                    if (idx != dict_tab_idx_) {
+                        dict_tab_idx_ = idx;
+                        dict_page_ = 0;
+                        rebuild_dict_lines();
+                        dirty_ = true;
+                    }
+                }
+                return ReaderAction::None;
+            }
+            // Bottom pager bar (H - 84 .. H)
+            if (ev.y >= H - 84) {
+                if (ev.x < W / 3 && dict_page_ > 0) { --dict_page_; dirty_ = true; }
+                else if (ev.x > (W * 2) / 3 && dict_page_ + 1 < max_pages) { ++dict_page_; dirty_ = true; }
+                else if (ev.x >= W / 3 && ev.x <= (W * 2) / 3 && dict_results_.empty()) {
+                    // Retry online lookup
+                    open_dict_lookup(dict_query_);
+                }
+                return ReaderAction::None;
+            }
+            // Tap body left/right turns definition page when multi-page
+            if (max_pages > 1) {
+                if (ev.x < W / 2 && dict_page_ > 0) { --dict_page_; dirty_ = true; }
+                else if (ev.x >= W / 2 && dict_page_ + 1 < max_pages) { ++dict_page_; dirty_ = true; }
+            }
+        }
+        return ReaderAction::None;
+    }
+
+    // ---- 5e. Full-Screen Offline Dictionary Manager (one-click open-source StarDict download) ----
+    if (panel_ == PanelMode::DictManager) {
+        const int W = display_.width();
+        auto close_mgr = [&]() {
+            if (!dict_query_.empty()) {
+                open_dict_lookup(dict_query_);
+            } else {
+                panel_ = PanelMode::None;
+                dirty_ = true;
+            }
+        };
+        if (ev.type == EventType::MenuToggle || ev.type == EventType::Quit) {
+            close_mgr();
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::Tap) {
+            // Top bar [返回] button
+            if (ev.y < 114 && ev.x >= W - 160) {
+                close_mgr();
+                return ReaderAction::None;
+            }
+            // Catalog rows (y = 186 + i * 164, h = 156)
+            for (int i = 0; i < static_cast<int>(dict_catalog_.size()); ++i) {
+                int ry = 186 + i * 164;
+                if (ev.y >= ry && ev.y < ry + 156) {
+                    if (ev.x >= W - 208) {
+                        if (dict_catalog_[static_cast<size_t>(i)].installed) {
+                            dict_.remove_catalog_dict(dict_catalog_[static_cast<size_t>(i)].dir_name);
+                            dict_catalog_ = dict_.list_catalog();
+                            toast_msg_ = "已删除词典";
+                            dirty_ = true;
+                        } else {
+                            pending_dict_download_idx_ = i;
+                            dirty_ = true;
+                        }
+                    }
+                    return ReaderAction::None;
+                }
+            }
+        }
+        return ReaderAction::None;
+    }
+
     // ---- 6. Normal Reading Mode (with Native-Grade Long-Press & Drag Highlighting!) ----
     if (sel_active_) {
         if (ev.type == EventType::DragMove && sel_dragging_) {
@@ -1200,6 +1375,20 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             Rect mr = selection_menu_rect();
             if (ev.x >= mr.x && ev.x <= mr.x + mr.w && ev.y >= mr.y && ev.y <= mr.y + mr.h) {
                 int col = std::clamp((ev.x - mr.x) * 4 / std::max(1, mr.w), 0, 3);
+                // Top fine-tune strip (mr.y .. mr.y + 62): [ 起点 ◀ ] [ 起点 ▶ ] [ 终点 ◀ ] [ 终点 ▶ ]
+                if (ev.y < mr.y + 62 && !page_chars_.empty() && sel_anchor_ >= 0 && sel_end_ >= 0) {
+                    int n_chars = static_cast<int>(page_chars_.size());
+                    int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, n_chars - 1);
+                    int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, n_chars - 1);
+                    if (col == 0 && lo > 0) --lo;
+                    else if (col == 1 && lo < hi) ++lo;
+                    else if (col == 2 && hi > lo) --hi;
+                    else if (col == 3 && hi + 1 < n_chars) ++hi;
+                    sel_anchor_ = lo;
+                    sel_end_ = hi;
+                    dirty_ = true;
+                    return ReaderAction::None;
+                }
                 int overlap_idx = find_overlapping_note_idx();
                 int sb = 0, eb = 0;
                 std::string sel_txt = selected_plain_text(sb, eb);
@@ -1260,6 +1449,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     open_write_thought(sel_txt, ch_start, ch_end);
                     return ReaderAction::None;
                 } else if (col == 2 && !sel_txt.empty()) {
+                    // [查词]: local StarDict (0 RAM binary search) + online fallback!
+                    sel_active_ = false;
+                    sel_menu_open_ = false;
+                    open_dict_lookup(sel_txt);
+                    return ReaderAction::None;
+                } else if (col == 3 && !sel_txt.empty()) {
                     // [搜本书]: instant search selected word/phrase across the whole book!
                     sel_active_ = false;
                     sel_menu_open_ = false;
@@ -1269,7 +1464,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     return ReaderAction::None;
                 }
             }
-            // Tap [取消] or anywhere outside selection menu -> cancel selection
+            // Tap anywhere outside selection menu -> cancel selection
             sel_active_ = false;
             sel_dragging_ = false;
             sel_menu_open_ = false;
@@ -1294,8 +1489,24 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             sel_dragging_ = true;
             sel_menu_open_ = false;
             sel_anchor_ = idx;
-            // Highlight 2 chars initially so user gets clear instant feedback under finger
-            sel_end_ = std::min(idx + 1, static_cast<int>(page_chars_.size()) - 1);
+            // Smart word selection: if user long-presses an English letter, auto-select the whole word!
+            auto is_word_ascii = [&](int ci) -> bool {
+                if (ci < 0 || ci >= static_cast<int>(page_chars_.size())) return false;
+                const auto& b = page_chars_[static_cast<size_t>(ci)];
+                if (b.byte_len != 1 || b.byte_pos >= page_plain_text_.size()) return false;
+                unsigned char ch = static_cast<unsigned char>(page_plain_text_[b.byte_pos]);
+                return std::isalnum(ch) || ch == '\'' || ch == '-';
+            };
+            if (is_word_ascii(idx)) {
+                int lo = idx, hi = idx;
+                while (lo > 0 && is_word_ascii(lo - 1) && (idx - lo) < 24) --lo;
+                while (hi + 1 < static_cast<int>(page_chars_.size()) && is_word_ascii(hi + 1) && (hi - idx) < 24) ++hi;
+                sel_anchor_ = lo;
+                sel_end_ = hi;
+            } else {
+                // Highlight 2 CJK chars initially for clear instant feedback under finger
+                sel_end_ = std::min(idx + 1, static_cast<int>(page_chars_.size()) - 1);
+            }
             sel_prev_end_ = sel_end_;
             sel_fast_drag_dirty_ = true;
         }
@@ -1314,11 +1525,56 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     if (ev.type == EventType::Tap) {
         const int W = display_.width();
         const int H = display_.height();
-        // 1-tap [‹ 返回原处] pill on footer bar after jumping via search or TOC
+        // Search hit shuttle bar: [ ‹ 上一处 | 列表 3/12 | 下一处 › | 返回 ]
+        if (bs_active_hit_idx_ >= 0 && !bs_hits_.empty() && ev.y >= H - 84 &&
+            ev.x >= W / 2 - 280 && ev.x <= W / 2 + 280) {
+            int rel_x = ev.x - (W / 2 - 280);
+            int part = std::clamp(rel_x * 4 / 560, 0, 3);
+            if (part == 0) {
+                if (bs_active_hit_idx_ > 0) {
+                    jump_to_search_hit(bs_hits_[static_cast<size_t>(bs_active_hit_idx_ - 1)], bs_active_hit_idx_ - 1, true);
+                } else {
+                    toast_msg_ = "已是第 1 处结果";
+                    dirty_ = true;
+                }
+            } else if (part == 1) {
+                panel_ = PanelMode::BookSearch;
+                bs_kb_visible_ = false;
+                dirty_ = true;
+            } else if (part == 2) {
+                if (bs_active_hit_idx_ + 1 < static_cast<int>(bs_hits_.size())) {
+                    jump_to_search_hit(bs_hits_[static_cast<size_t>(bs_active_hit_idx_ + 1)], bs_active_hit_idx_ + 1, true);
+                } else {
+                    toast_msg_ = "已是最后一处结果";
+                    dirty_ = true;
+                }
+            } else {
+                // Return to original reading position and dismiss shuttle
+                bs_active_hit_idx_ = -1;
+                bs_highlight_query_.clear();
+                if (has_jump_back_) {
+                    int dst_ch = jump_back_chapter_;
+                    int dst_pg = jump_back_page_;
+                    has_jump_back_ = false;
+                    if (dst_ch != cur_chapter_pos_ || pages_.empty()) {
+                        load_chapter(dst_ch, false, 0);
+                    }
+                    cur_page_ = std::clamp(dst_pg, 0, std::max(0, static_cast<int>(pages_.size()) - 1));
+                    turns_since_full_ = cfg_.full_refresh_every;
+                    update_sync_position();
+                    toast_msg_ = "已返回原阅读位置";
+                }
+                dirty_ = true;
+            }
+            return ReaderAction::None;
+        }
+        // 1-tap [‹ 返回原处] pill on footer bar after jumping via TOC or bookmark
         if (has_jump_back_ && ev.y >= H - 82 && ev.x >= W / 2 - 140 && ev.x <= W / 2 + 140) {
             int dst_ch = jump_back_chapter_;
             int dst_pg = jump_back_page_;
             has_jump_back_ = false;
+            bs_active_hit_idx_ = -1;
+            bs_highlight_query_.clear();
             if (dst_ch != cur_chapter_pos_ || pages_.empty()) {
                 load_chapter(dst_ch, false, 0);
             }
@@ -1458,6 +1714,12 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         run_font_download(canvas, idx);
         force_full_refresh = true;
     }
+    if (pending_dict_download_idx_ >= 0) {
+        int idx = pending_dict_download_idx_;
+        pending_dict_download_idx_ = -1;
+        run_dict_download(canvas, idx);
+        force_full_refresh = true;
+    }
 
     // Fast footer-only partial update when background download advances (zero distraction!)
     if (!dirty_ && !force_full_refresh && footer_dirty_ && panel_ == PanelMode::None) {
@@ -1577,6 +1839,13 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
+    if (panel_ == PanelMode::DictManager) {
+        render_dict_manager(canvas);
+        if (cfg_.dark_mode) invert_canvas(canvas);
+        display_.present(canvas.data(), RefreshMode::QualityPartial);
+        return;
+    }
+
     // Crisp high-contrast header + Kindle-style bookmark ribbon in top-right corner when bookmarked
     std::string ch_title = (cur_chapter_pos_ < static_cast<int>(chapters_.size()))
         ? chapters_[static_cast<size_t>(cur_chapter_pos_)].title : "";
@@ -1667,8 +1936,24 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     int rw = font_.measure_width(right_info, 24);
     font_.draw_text(canvas, W - cfg_.margin_x - rw, H - 26, right_info, 24, 50);
 
-    // Unobtrusive 1-tap [‹ 返回原处] pill in footer center after jumping via search or TOC
-    if (has_jump_back_ && panel_ == PanelMode::None) {
+    // Unobtrusive footer center pill: search shuttle bar OR 1-tap [‹ 返回原处]
+    if (bs_active_hit_idx_ >= 0 && !bs_hits_.empty() && panel_ == PanelMode::None) {
+        const int pw = 560, ph = 44;
+        int px = (W - pw) / 2;
+        int py = H - 56;
+        canvas.fill_rect(px, py, pw, ph, 246);
+        canvas.stroke_rect(px, py, pw, ph, 2, 0);
+        int cw = pw / 4;
+        std::string mid = std::to_string(bs_active_hit_idx_ + 1) + "/" + std::to_string(bs_hits_.size());
+        std::string lbls[4] = {"‹ 上一处", "列表 " + mid, "下一处 ›", "返回原处"};
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) canvas.draw_vline(px + i * cw, py + 8, ph - 16, 160);
+            bool disabled = (i == 0 && bs_active_hit_idx_ == 0) ||
+                            (i == 2 && bs_active_hit_idx_ + 1 >= static_cast<int>(bs_hits_.size()));
+            int lw = font_.measure_width(lbls[i], 22);
+            font_.draw_text(canvas, px + i * cw + std::max(4, (cw - lw) / 2), py + 30, lbls[i], 22, disabled ? 150 : 0);
+        }
+    } else if (has_jump_back_ && panel_ == PanelMode::None) {
         std::string jb = "‹ 返回原处";
         int jw = font_.measure_width(jb, 24);
         int pw = jw + 32;
@@ -1691,6 +1976,8 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_brightness_panel(canvas);
     } else if (panel_ == PanelMode::NoteDetail) {
         render_note_detail_panel(canvas);
+    } else if (panel_ == PanelMode::DictPopup) {
+        render_dict_popup(canvas);
     }
 
     bool do_full = force_full_refresh || (has_images && panel_ == PanelMode::None) ||
@@ -2588,10 +2875,42 @@ void ReaderView::render_book_detail(Canvas& canvas) {
 
 void ReaderView::open_book_search() {
     if (!pinyin_.ready()) pinyin_.init(cfg_.data_dir);
+    if (!bs_history_loaded_) load_bs_history();
     panel_ = PanelMode::BookSearch;
     bs_kb_visible_ = true;
     bs_shift_on_ = false;
     dirty_ = true;
+}
+
+void ReaderView::load_bs_history() {
+    bs_history_loaded_ = true;
+    bs_history_.clear();
+    std::ifstream ifs(cfg_.data_dir + "/book_search_history.json");
+    if (!ifs.is_open()) return;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    Json j;
+    if (!Json::parse(ss.str(), j) || !j.is_array()) return;
+    for (const auto& it : j.as_array()) {
+        std::string s = it.as_string();
+        if (!s.empty() && bs_history_.size() < 6) bs_history_.push_back(std::move(s));
+    }
+}
+
+void ReaderView::save_bs_history() const {
+    Json arr = Json::array();
+    for (const auto& s : bs_history_) arr.push_back(s);
+    std::ofstream ofs(cfg_.data_dir + "/book_search_history.json");
+    if (ofs.is_open()) ofs << arr.dump();
+}
+
+void ReaderView::record_bs_history(const std::string& q) {
+    if (q.empty()) return;
+    if (!bs_history_loaded_) load_bs_history();
+    bs_history_.erase(std::remove(bs_history_.begin(), bs_history_.end(), q), bs_history_.end());
+    bs_history_.insert(bs_history_.begin(), q);
+    if (bs_history_.size() > 6) bs_history_.resize(6);
+    save_bs_history();
 }
 
 void ReaderView::update_bs_pinyin() {
@@ -2622,6 +2941,8 @@ void ReaderView::run_book_search(bool hide_kb) {
         dirty_ = true;
         return;
     }
+
+    if (hide_kb) record_bs_history(bs_query_);
 
     std::string err;
     api_.search_in_book(book_.book_id, chapters_, bs_query_, bs_hits_, &err);
@@ -2765,7 +3086,7 @@ void ReaderView::handle_bs_keyboard_tap(int x, int y) {
     }
 }
 
-void ReaderView::jump_to_search_hit(const BookSearchHit& hit) {
+void ReaderView::jump_to_search_hit(const BookSearchHit& hit, int hit_idx, bool preserve_jump_back) {
     int ch_idx = -1;
     for (int i = 0; i < static_cast<int>(chapters_.size()); ++i) {
         if (chapters_[static_cast<size_t>(i)].chapter_uid == hit.chapter_uid) {
@@ -2775,10 +3096,14 @@ void ReaderView::jump_to_search_hit(const BookSearchHit& hit) {
     }
     if (ch_idx < 0) return;
 
-    // Save current reading position so user can 1-tap [‹ 返回原处] after inspecting search hit!
-    jump_back_chapter_ = cur_chapter_pos_;
-    jump_back_page_ = cur_page_;
-    has_jump_back_ = true;
+    // Save original reading position once so user can 1-tap [返回原处] even after shuttling across multiple hits!
+    if (!preserve_jump_back || !has_jump_back_) {
+        jump_back_chapter_ = cur_chapter_pos_;
+        jump_back_page_ = cur_page_;
+        has_jump_back_ = true;
+    }
+    bs_active_hit_idx_ = hit_idx;
+    bs_highlight_query_ = hit.keyword;
 
     panel_ = PanelMode::None;
     if (ch_idx != cur_chapter_pos_ || pages_.empty()) {
@@ -3048,6 +3373,15 @@ void ReaderView::draw_page_highlights_and_selection(Canvas& canvas, bool for_dra
             canvas.fill_rect(b1.x1 - 2, b1.y_top, 4, b1.y_base - b1.y_top + 10, 0);
         }
     }
+
+    // 3. In-book search keyword highlight (so eyes immediately lock onto matched term!)
+    if (!for_drag_only && !bs_highlight_query_.empty() && bs_highlight_query_.size() <= page_plain_text_.size()) {
+        size_t pos = 0;
+        while ((pos = page_plain_text_.find(bs_highlight_query_, pos)) != std::string::npos) {
+            draw_span(pos, pos + bs_highlight_query_.size(), true, -1, false);
+            pos += bs_highlight_query_.size();
+        }
+    }
 }
 
 void ReaderView::render_note_detail_panel(Canvas& canvas) {
@@ -3143,7 +3477,7 @@ Rect ReaderView::selection_menu_rect() const {
     const int W = display_.width();
     const int H = display_.height();
     const int mw = std::min(W - 60, 740);
-    const int mh = 92;
+    const int mh = 152; // Top 62px fine-tune strip + bottom 90px 4-action bar
     int mx = (W - mw) / 2;
     int my = H / 2 - mh / 2;
     if (!page_chars_.empty() && sel_anchor_ >= 0 && sel_end_ >= 0) {
@@ -3160,17 +3494,32 @@ Rect ReaderView::selection_menu_rect() const {
 
 void ReaderView::draw_selection_menu(Canvas& canvas) {
     Rect r = selection_menu_rect();
-    canvas.fill_rect(r.x + 6, r.y + 6, r.w, r.h, 160); // Crisp E-Ink drop shadow
-    canvas.fill_rect(r.x, r.y, r.w, r.h, 0);
-    canvas.stroke_rect(r.x, r.y, r.w, r.h, 2, 255);
+    const int tune_h = 62;
+    const int act_y = r.y + tune_h;
+    const int act_h = r.h - tune_h;
 
-    bool has_overlap = (find_overlapping_note_idx() >= 0);
-    const char* labels[4] = {has_overlap ? "删除划线" : "划线", "写想法", "搜本书", "取消"};
+    canvas.fill_rect(r.x + 6, r.y + 6, r.w, r.h, 160); // Crisp E-Ink drop shadow
+
+    // Top row: per-character selection fine-tuning strip [ 起点 ◀ ] [ 起点 ▶ ] [ 终点 ◀ ] [ 终点 ▶ ]
+    canvas.fill_rect(r.x, r.y, r.w, tune_h, 242);
+    canvas.stroke_rect(r.x, r.y, r.w, tune_h, 2, 0);
+    const char* tune_labels[4] = {"起点 ◀", "起点 ▶", "终点 ◀", "终点 ▶"};
     int col_w = r.w / 4;
     for (int i = 0; i < 4; ++i) {
-        if (i > 0) canvas.fill_rect(r.x + i * col_w, r.y + 20, 2, r.h - 40, 120);
+        if (i > 0) canvas.fill_rect(r.x + i * col_w, r.y + 12, 2, tune_h - 24, 180);
+        int tw = font_.measure_width(tune_labels[i], 23);
+        font_.draw_text(canvas, r.x + i * col_w + (col_w - tw) / 2, r.y + 41, tune_labels[i], 23, 20);
+    }
+
+    // Bottom row: high-contrast 4-button action bar
+    canvas.fill_rect(r.x, act_y, r.w, act_h, 0);
+    canvas.stroke_rect(r.x, act_y, r.w, act_h, 2, 255);
+    bool has_overlap = (find_overlapping_note_idx() >= 0);
+    const char* labels[4] = {has_overlap ? "删除划线" : "划线", "写想法", "查词", "搜本书"};
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0) canvas.fill_rect(r.x + i * col_w, act_y + 18, 2, act_h - 36, 120);
         int tw = font_.measure_width(labels[i], 28);
-        font_.draw_text(canvas, r.x + i * col_w + (col_w - tw) / 2, r.y + 58, labels[i], 28, 255, i == 0);
+        font_.draw_text(canvas, r.x + i * col_w + (col_w - tw) / 2, act_y + 56, labels[i], 28, 255, i == 0);
     }
 }
 
@@ -3514,7 +3863,10 @@ void ReaderView::render_book_search(Canvas& canvas) {
     font_.draw_text(canvas, btn_x + (btn_w - sw) / 2, 72, "搜索", 34, 255);
     canvas.fill_rect(0, 114, W, 3, 0);
 
-    int per_page = bs_kb_visible_ ? std::max(2, (kb_top - 126) / 148) : std::max(4, (H - 236) / 148);
+    const bool show_hist_bar = bs_kb_visible_ && !bs_history_.empty();
+    const int hist_top = kb_top - 64;
+    const int list_bottom = show_hist_bar ? hist_top : (bs_kb_visible_ ? kb_top : H - 118);
+    int per_page = std::max(2, (list_bottom - 126) / 148);
     if (bs_hits_.empty()) {
         std::string tip = !bs_status_.empty() ? bs_status_ : "输入关键词即可即时搜索全书（选词自动搜）";
         font_.draw_text_clipped(canvas, 48, 200, W - 96, tip, 30, 60);
@@ -3547,6 +3899,28 @@ void ReaderView::render_book_search(Canvas& canvas) {
             }
             canvas.draw_hline(48, top + 144, W - 96, 200);
         }
+    }
+
+    // Recent search history quick-chip bar right above keyboard
+    bs_history_chips_.clear();
+    if (show_hist_bar) {
+        canvas.fill_rect(0, hist_top, W, 64, 248);
+        canvas.draw_hline(0, hist_top, W, 190);
+        font_.draw_text(canvas, 28, hist_top + 41, "历史", 22, 100);
+        int cx = 86;
+        const int max_x = W - 120;
+        for (const auto& q : bs_history_) {
+            int tw = std::min(220, font_.measure_width(q, 23));
+            int cw = tw + 28;
+            if (cx + cw > max_x) break;
+            canvas.fill_rect(cx, hist_top + 11, cw, 42, 255);
+            canvas.stroke_rect(cx, hist_top + 11, cw, 42, 1, 90);
+            font_.draw_text_clipped(canvas, cx + 14, hist_top + 40, cw - 24, q, 23, 20);
+            bs_history_chips_.push_back({cx, hist_top + 11, cw, 42, q});
+            cx += cw + 12;
+        }
+        int clr_w = font_.measure_width("清空", 22);
+        font_.draw_text(canvas, W - 32 - clr_w, hist_top + 41, "清空", 22, 90);
     }
 
     if (bs_kb_visible_) {
@@ -3818,6 +4192,342 @@ void ReaderView::jump_to_bookmark(const PageBookmarkItem& bm) {
     load_chapter(target_pos, false, bm.char_offset);
     update_sync_position();
     dirty_ = true;
+}
+
+void ReaderView::open_dict_lookup(const std::string& word) {
+    // Trim surrounding whitespace
+    size_t s = 0, e = word.size();
+    while (s < e && std::isspace(static_cast<unsigned char>(word[s]))) ++s;
+    while (e > s && std::isspace(static_cast<unsigned char>(word[e - 1]))) --e;
+    dict_query_ = word.substr(s, e - s);
+    dict_results_.clear();
+    dict_tab_idx_ = 0;
+    dict_page_ = 0;
+    dict_wrapped_lines_.clear();
+
+    if (!dict_query_.empty()) {
+        dict_results_ = dict_.lookup(dict_query_, false);
+    }
+    rebuild_dict_lines();
+    panel_ = PanelMode::DictPopup;
+    dirty_ = true;
+}
+
+void ReaderView::rebuild_dict_lines() {
+    dict_wrapped_lines_.clear();
+    if (dict_results_.empty()) return;
+    if (dict_tab_idx_ < 0 || dict_tab_idx_ >= static_cast<int>(dict_results_.size())) {
+        dict_tab_idx_ = 0;
+    }
+
+    const auto& res = dict_results_[static_cast<size_t>(dict_tab_idx_)];
+    const int max_w = std::max(200, display_.width() - 96);
+    const int font_sz = 28;
+
+    std::string cur;
+    int cur_w = 0;
+    bool prev_empty = false;
+
+    auto flush_line = [&](bool allow_empty) {
+        if (cur.empty()) {
+            if (allow_empty && !prev_empty && !dict_wrapped_lines_.empty()) {
+                dict_wrapped_lines_.push_back("");
+                prev_empty = true;
+            }
+        } else {
+            dict_wrapped_lines_.push_back(cur);
+            cur.clear();
+            cur_w = 0;
+            prev_empty = false;
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < res.definition.size()) {
+        size_t prev = pos;
+        uint32_t cp = utf8_next(res.definition, pos);
+        if (cp == 0) break;
+        if (cp == '\r') continue;
+        if (cp == '\n') {
+            flush_line(true);
+            continue;
+        }
+        int adv = font_.get_glyph(cp, font_sz).advance_x;
+        if (cur_w + adv > max_w && !cur.empty()) {
+            flush_line(false);
+        }
+        cur.append(res.definition, prev, pos - prev);
+        cur_w += adv;
+    }
+    flush_line(false);
+}
+
+void ReaderView::render_dict_popup(Canvas& canvas) {
+    const int W = canvas.width();
+    const int H = canvas.height();
+    const int top = H - 640;
+    const int lines_per_page = 9;
+
+    // White half-screen card anchored at bottom so top reading context stays visible
+    canvas.fill_rect(0, top, W, 640, 255);
+    canvas.fill_rect(0, top, W, 3, 0);
+
+    // Header bar (top .. top + 84): word title + [搜本书] + [关闭]
+    std::string title = dict_query_;
+    if (!dict_results_.empty() && dict_tab_idx_ >= 0 &&
+        dict_tab_idx_ < static_cast<int>(dict_results_.size())) {
+        const auto& r = dict_results_[static_cast<size_t>(dict_tab_idx_)];
+        if (!r.headword.empty() && r.headword != dict_query_) {
+            title += "  (" + r.headword + ")";
+        }
+    }
+    font_.draw_text_clipped(canvas, 48, top + 54, W - 432, title, 34, 0, true);
+
+    // [词典] button (x = W - 368, w = 96)
+    int dx = W - 368;
+    canvas.stroke_rect(dx, top + 16, 96, 52, 2, 60);
+    int dw = font_.measure_width("词典", 24);
+    font_.draw_text(canvas, dx + (96 - dw) / 2, top + 51, "词典", 24, 20);
+
+    // [搜本书] button (x = W - 256, w = 116)
+    int sx = W - 256;
+    canvas.stroke_rect(sx, top + 16, 116, 52, 2, 60);
+    int sw = font_.measure_width("搜本书", 24);
+    font_.draw_text(canvas, sx + (116 - sw) / 2, top + 51, "搜本书", 24, 20);
+
+    // [关闭] button (x = W - 124, w = 88)
+    int cx = W - 124;
+    canvas.stroke_rect(cx, top + 16, 88, 52, 2, 60);
+    int cw = font_.measure_width("关闭", 24);
+    font_.draw_text(canvas, cx + (88 - cw) / 2, top + 51, "关闭", 24, 20);
+
+    canvas.draw_hline(0, top + 84, W, 180);
+
+    // Dictionary switcher tabs / source bar (top + 84 .. top + 144)
+    bool has_online = false;
+    for (const auto& r : dict_results_) {
+        if (r.from_online) { has_online = true; break; }
+    }
+    int tab_avail_w = (!has_online && !dict_query_.empty()) ? (W - 224) : (W - 80);
+
+    if (dict_results_.size() > 1) {
+        int n = static_cast<int>(std::min<size_t>(dict_results_.size(), 4));
+        int tw = tab_avail_w / std::max(1, n);
+        for (int i = 0; i < n; ++i) {
+            int tx = 40 + i * tw;
+            bool active = (i == dict_tab_idx_);
+            std::string label = dict_results_[static_cast<size_t>(i)].dict_name;
+            if (dict_results_[static_cast<size_t>(i)].from_online) label = "在线(有道)";
+            font_.draw_text_clipped(canvas, tx + 8, top + 124, tw - 16, label, 24, active ? 0 : 100, active);
+            if (active) {
+                canvas.fill_rect(tx + 8, top + 138, tw - 16, 4, 0);
+            }
+        }
+    } else if (dict_results_.size() == 1) {
+        std::string src = dict_results_[0].dict_name;
+        if (dict_results_[0].from_online) {
+            src += "  ·  在线查词 (本地词典 " + std::to_string(dict_.local_dict_count()) + " 本)";
+        } else {
+            src += "  ·  本地离线";
+        }
+        font_.draw_text_clipped(canvas, 48, top + 124, tab_avail_w - 8, src, 24, 40, !dict_results_[0].from_online);
+        if (!dict_results_[0].from_online) {
+            int lw = std::min(tab_avail_w - 8, font_.measure_width(src, 24));
+            canvas.fill_rect(48, top + 138, lw, 3, 0);
+        }
+    } else {
+        std::string src = "本地词典: " + std::to_string(dict_.local_dict_count()) + " 本";
+        font_.draw_text_clipped(canvas, 48, top + 124, tab_avail_w - 8, src, 24, 90);
+    }
+
+    if (!has_online && !dict_query_.empty()) {
+        int ox = W - 168;
+        canvas.stroke_rect(ox, top + 92, 132, 44, 1, 90);
+        int ow = font_.measure_width("+ 在线查词", 21);
+        font_.draw_text(canvas, ox + (132 - ow) / 2, top + 122, "+ 在线查词", 21, 30);
+    }
+    canvas.draw_hline(0, top + 144, W, 200);
+
+    // Definition body (top + 148 .. H - 84)
+    if (dict_results_.empty()) {
+        std::string msg = "未查到「" + dict_query_ + "」的释义";
+        font_.draw_text_clipped(canvas, 48, top + 206, W - 96, msg, 30, 0, true);
+        if (dict_.local_dict_count() == 0) {
+            font_.draw_text_clipped(canvas, 48, top + 260, W - 96,
+                                    "当前未安装本地离线词典，联网时将自动调用有道在线查词。", 25, 70);
+            font_.draw_text_clipped(canvas, 48, top + 302, W - 96,
+                                    "点击右上角「词典」可一键下载免费开源离线词典。", 24, 60);
+            font_.draw_text_clipped(canvas, 48, top + 340, W - 96,
+                                    "也可手动放入 /mnt/us/weread4kindle/dict/（自动共享 KOReader 词典）", 23, 90);
+        } else {
+            font_.draw_text_clipped(canvas, 48, top + 260, W - 96,
+                                    "本地词典未收录该词条，且当前在线查词无结果。", 25, 70);
+            font_.draw_text_clipped(canvas, 48, top + 302, W - 96,
+                                    "可尝试缩短选词范围，或点击下方「搜本书」查找上下文。", 24, 90);
+        }
+    } else {
+        int max_pages = std::max(1, static_cast<int>((dict_wrapped_lines_.size() + lines_per_page - 1) / lines_per_page));
+        if (dict_page_ >= max_pages) dict_page_ = max_pages - 1;
+        size_t start = static_cast<size_t>(dict_page_ * lines_per_page);
+        size_t end = std::min(dict_wrapped_lines_.size(), start + lines_per_page);
+        for (size_t i = start; i < end; ++i) {
+            int row = static_cast<int>(i - start);
+            int y = top + 186 + row * 42;
+            if (!dict_wrapped_lines_[i].empty()) {
+                font_.draw_text_clipped(canvas, 48, y, W - 96, dict_wrapped_lines_[i], 28, 15);
+            }
+        }
+    }
+
+    // Bottom pager bar (H - 84 .. H)
+    canvas.draw_hline(0, H - 84, W, 180);
+    if (dict_results_.empty()) {
+        std::string retry = "点击此处重试在线查词";
+        int rw = font_.measure_width(retry, 26);
+        font_.draw_text(canvas, (W - rw) / 2, H - 32, retry, 26, 40);
+    } else {
+        int max_pages = std::max(1, static_cast<int>((dict_wrapped_lines_.size() + lines_per_page - 1) / lines_per_page));
+        std::string pinfo = std::to_string(dict_page_ + 1) + " / " + std::to_string(max_pages);
+        int pw = font_.measure_width(pinfo, 28);
+        font_.draw_text(canvas, (W - pw) / 2, H - 30, pinfo, 28, 20);
+        if (dict_page_ > 0) {
+            font_.draw_text(canvas, 48, H - 30, "‹ 上一页", 28, 0);
+        }
+        if (dict_page_ + 1 < max_pages) {
+            int nw = font_.measure_width("下一页 ›", 28);
+            font_.draw_text(canvas, W - 48 - nw, H - 30, "下一页 ›", 28, 0);
+        }
+    }
+}
+
+void ReaderView::open_dict_manager() {
+    dict_.reload_local_dicts();
+    dict_catalog_ = dict_.list_catalog();
+    panel_ = PanelMode::DictManager;
+    dirty_ = true;
+}
+
+void ReaderView::run_dict_download(Canvas& canvas, int catalog_idx) {
+    if (catalog_idx < 0 || catalog_idx >= static_cast<int>(dict_catalog_.size())) return;
+    const DictCatalogItem item = dict_catalog_[static_cast<size_t>(catalog_idx)];
+
+    const int W = canvas.width();
+    const int H = canvas.height();
+    const int bw = W - 120;
+    const int box_h = 270;
+    const int bx = 60;
+    const int by = (H - box_h) / 2;
+    Rect modal_rect{bx, by, bw, box_h};
+
+    int last_pct = -10;
+    auto draw_dl = [&](int pct, const std::string& sub) {
+        canvas.fill_rect(bx, by, bw, box_h, 255);
+        canvas.stroke_rect(bx, by, bw, box_h, 3, 0);
+        font_.draw_text_clipped(canvas, bx + 40, by + 66, bw - 80, "下载词典 · " + item.name, 30, 0, true);
+        font_.draw_text_clipped(canvas, bx + 40, by + 118, bw - 80, sub, 24, 50);
+
+        int bar_x = bx + 40, bar_y = by + 150, bar_w = bw - 80, bar_h = 16;
+        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, 230);
+        int fill_w = bar_w * std::clamp(pct, 0, 100) / 100;
+        if (fill_w > 0) canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, 0);
+
+        std::string hint = "轻触任意处取消";
+        int hw = font_.measure_width(hint, 22);
+        font_.draw_text(canvas, bx + (bw - hw) / 2, by + box_h - 30, hint, 22, 110);
+        display_.present(canvas.data(), RefreshMode::FastPartial, &modal_rect);
+    };
+
+    draw_dl(0, "正在连接开源词典镜像...");
+    std::string err;
+    bool ok = dict_.download_catalog_dict(item, [&](int64_t now_b, int64_t total_b) {
+        int64_t denom = (total_b > 0) ? total_b : std::max<int64_t>(1, item.approx_bytes);
+        int pct = static_cast<int>(std::min<int64_t>(100, (now_b * 100) / denom));
+        if (pct - last_pct >= 3 || pct == 100) {
+            last_pct = pct;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.1f / %.1f MB (%d%%)",
+                          now_b / 1048576.0, denom / 1048576.0, pct);
+            draw_dl(pct, pct >= 100 ? "正在流式解压并建立索引..." : std::string(buf));
+        }
+        InputEvent ev = input_.poll(0);
+        if (ev.type == EventType::Tap || ev.type == EventType::Quit) return false;
+        return true;
+    }, &err);
+
+    dict_catalog_ = dict_.list_catalog();
+    if (ok) {
+        toast_msg_ = "已安装: " + item.name;
+    } else {
+        toast_msg_ = "下载失败: " + (err.empty() ? std::string("请检查网络连接") : err);
+    }
+    dirty_ = true;
+}
+
+void ReaderView::render_dict_manager(Canvas& canvas) {
+    const int W = canvas.width();
+    const int H = canvas.height();
+    canvas.clear(255);
+
+    // Top bar (0 .. 114)
+    font_.draw_text(canvas, 48, 72, "离线词典管理", 38, 0, true);
+    int bx = W - 148;
+    canvas.stroke_rect(bx, 30, 104, 54, 2, 40);
+    int bw = font_.measure_width("返回", 26);
+    font_.draw_text(canvas, bx + (104 - bw) / 2, 66, "返回", 26, 0);
+    canvas.draw_hline(0, 114, W, 120);
+
+    // Section 1: Free open-source StarDict one-click catalog
+    font_.draw_text(canvas, 48, 162, "免费开源词典（一键下载 · StarDict 格式）", 26, 70, true);
+    for (int i = 0; i < static_cast<int>(dict_catalog_.size()); ++i) {
+        const auto& it = dict_catalog_[static_cast<size_t>(i)];
+        int ry = 186 + i * 164;
+        canvas.stroke_rect(48, ry, W - 96, 148, 1, 180);
+
+        font_.draw_text_clipped(canvas, 72, ry + 50, W - 300, it.name, 30, 0, true);
+        font_.draw_text_clipped(canvas, 72, ry + 92, W - 300, it.desc, 23, 70);
+
+        char szbuf[32];
+        std::snprintf(szbuf, sizeof(szbuf), "约 %.1f MB", it.approx_bytes / 1048576.0);
+        std::string meta = std::string(szbuf) + (it.installed ? "  ·  已安装" : "  ·  未安装");
+        font_.draw_text_clipped(canvas, 72, ry + 128, W - 300, meta, 22, it.installed ? 30 : 110);
+
+        if (it.installed) {
+            int ax = W - 196;
+            canvas.stroke_rect(ax, ry + 44, 128, 58, 2, 100);
+            int aw = font_.measure_width("删除", 25);
+            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 82, "删除", 25, 50);
+        } else {
+            int ax = W - 196;
+            canvas.fill_rect(ax, ry + 44, 128, 58, 0);
+            int aw = font_.measure_width("下载", 25);
+            font_.draw_text(canvas, ax + (128 - aw) / 2, ry + 82, "下载", 25, 255, true);
+        }
+    }
+
+    // Section 2: Currently loaded local dictionaries (App + shared KOReader)
+    int sec2_y = 186 + static_cast<int>(dict_catalog_.size()) * 164 + 34;
+    canvas.draw_hline(48, sec2_y - 24, W - 96, 200);
+    auto names = dict_.local_dict_names();
+    std::string sec2_title = "本机已加载离线词典（共 " + std::to_string(names.size()) + " 本）";
+    font_.draw_text(canvas, 48, sec2_y + 12, sec2_title, 26, 70, true);
+
+    if (names.empty()) {
+        font_.draw_text_clipped(canvas, 48, sec2_y + 58, W - 96,
+                                "暂未检测到本地词典，可点击上方「下载」直接安装，或联网自动使用有道查词。", 24, 90);
+    } else {
+        int y = sec2_y + 56;
+        for (size_t i = 0; i < names.size() && y < H - 108; ++i) {
+            font_.draw_text_clipped(canvas, 64, y, W - 128, "• " + names[i], 25, 30);
+            y += 38;
+        }
+    }
+
+    // Bottom hint / toast bar
+    canvas.draw_hline(0, H - 84, W, 180);
+    std::string footer = !toast_msg_.empty()
+        ? toast_msg_
+        : "词典目录: /mnt/us/weread4kindle/dict/（同时自动共享 KOReader 词典）";
+    font_.draw_text_clipped(canvas, 48, H - 32, W - 96, footer, 23, !toast_msg_.empty() ? 0 : 100);
 }
 
 } // namespace wr

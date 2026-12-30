@@ -12,6 +12,7 @@
 #include "ui/shelf_view.hpp"
 #include "weread/api.hpp"
 #include "weread/auth.hpp"
+#include "weread/dict_service.hpp"
 #include "weread/download_manager.hpp"
 #include "weread/http_client.hpp"
 #include "weread/sync.hpp"
@@ -37,6 +38,7 @@ private:
     HttpClient http_;
     std::unique_ptr<AuthService> auth_;
     std::unique_ptr<WeReadApi> api_;
+    std::unique_ptr<DictService> dict_;
     std::unique_ptr<DownloadManager> download_mgr_;
     std::unique_ptr<SyncService> sync_;
 
