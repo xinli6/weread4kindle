@@ -1574,8 +1574,9 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 sel_anchor_ = lo;
                 sel_end_ = hi;
             } else {
-                // Highlight 2 CJK chars initially for clear instant feedback under finger
-                sel_end_ = std::min(idx + 1, static_cast<int>(page_chars_.size()) - 1);
+                // Single CJK character on stationary long-press (easy single-char dict lookup;
+                // dragging immediately extends the selection across multiple characters/lines).
+                sel_end_ = idx;
             }
             sel_prev_end_ = sel_end_;
             sel_fast_drag_dirty_ = true;
