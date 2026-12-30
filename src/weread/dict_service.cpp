@@ -1099,28 +1099,44 @@ bool DictService::start_background_download(const DictCatalogItem& item) {
         bool is_json_src = ends_with_ci(item.url, ".json");
         std::string dl_path = dict_root + "/_bg_" + item.dir_name + (is_json_src ? ".json.tmp" : ".zip.tmp");
 
-        std::string dl_url = item.url;
-        if (!cfg_.update_mirror.empty() &&
-            (dl_url.rfind("https://github.com/", 0) == 0 ||
-             dl_url.rfind("https://raw.githubusercontent.com/", 0) == 0)) {
-            dl_url = cfg_.update_mirror + dl_url;
+        std::vector<std::string> candidate_urls;
+        bool is_gh = (item.url.rfind("https://github.com/", 0) == 0 ||
+                      item.url.rfind("https://raw.githubusercontent.com/", 0) == 0);
+        if (is_gh) {
+            if (!cfg_.update_mirror.empty()) {
+                candidate_urls.push_back(cfg_.update_mirror + item.url);
+            }
+            // Domestic China-friendly GitHub acceleration mirrors first, then direct GitHub fallback
+            candidate_urls.push_back("https://gh-proxy.com/" + item.url);
+            candidate_urls.push_back("https://ghproxy.net/" + item.url);
+            candidate_urls.push_back(item.url);
+        } else {
+            candidate_urls.push_back(item.url);
         }
 
-        int last_pct = -5;
         std::string err;
-        auto hdrs = build_dict_download_headers(dl_url, cfg_);
-        bool dl_ok = bg_http.download_file(dl_url, dl_path, [&](int64_t now_b, int64_t tot_b) {
-            if (dl_cancel_.load()) return false;
-            int64_t denom = (tot_b > 0) ? tot_b : std::max<int64_t>(1, item.approx_bytes);
-            int pct = static_cast<int>(std::min<int64_t>(99, (now_b * 100) / denom));
-            if (pct - last_pct >= 5) {
-                last_pct = pct;
-                std::lock_guard<std::mutex> lk(dl_mu_);
-                dl_prog_.pct = pct;
-                ++dl_prog_.revision;
-            }
-            return true;
-        }, &err, hdrs);
+        bool dl_ok = false;
+        for (const auto& dl_url : candidate_urls) {
+            if (dl_cancel_.load()) break;
+            int last_pct = -5;
+            auto hdrs = build_dict_download_headers(dl_url, cfg_);
+            err.clear();
+            dl_ok = bg_http.download_file(dl_url, dl_path, [&](int64_t now_b, int64_t tot_b) {
+                if (dl_cancel_.load()) return false;
+                int64_t denom = (tot_b > 0) ? tot_b : std::max<int64_t>(1, item.approx_bytes);
+                int pct = static_cast<int>(std::min<int64_t>(99, (now_b * 100) / denom));
+                if (pct - last_pct >= 5) {
+                    last_pct = pct;
+                    std::lock_guard<std::mutex> lk(dl_mu_);
+                    dl_prog_.pct = pct;
+                    ++dl_prog_.revision;
+                }
+                return true;
+            }, &err, hdrs);
+            if (dl_ok) break;
+            log_warn("DictService", "Download mirror failed (" + dl_url + "): " + err);
+            std::remove(dl_path.c_str());
+        }
 
         bool inst_ok = false;
         if (dl_ok && !dl_cancel_.load()) {
