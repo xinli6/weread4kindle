@@ -1106,9 +1106,11 @@ bool DictService::start_background_download(const DictCatalogItem& item) {
             if (!cfg_.update_mirror.empty()) {
                 candidate_urls.push_back(cfg_.update_mirror + item.url);
             }
-            // Domestic China-friendly GitHub acceleration mirrors first, then direct GitHub fallback
+            // Verified China-friendly GitHub acceleration mirrors (fastest first), then direct fallback
+            candidate_urls.push_back("https://hk.gh-proxy.com/" + item.url);
             candidate_urls.push_back("https://gh-proxy.com/" + item.url);
             candidate_urls.push_back("https://ghproxy.net/" + item.url);
+            candidate_urls.push_back("https://wget.la/" + item.url);
             candidate_urls.push_back(item.url);
         } else {
             candidate_urls.push_back(item.url);

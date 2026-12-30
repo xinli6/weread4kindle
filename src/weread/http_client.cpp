@@ -3,10 +3,12 @@
 #include "core/log.hpp"
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <curl/curl.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace wr {
@@ -302,78 +304,159 @@ bool HttpClient::download_file(const std::string& url, const std::string& dest_p
         if (err) *err = "offline (no network route)";
         return false;
     }
-    FILE* fp = std::fopen(dest_path.c_str(), "wb");
-    if (!fp) {
-        if (err) *err = "Cannot open file for writing: " + dest_path;
-        return false;
-    }
 
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        std::fclose(fp);
-        if (err) *err = "curl_easy_init failed";
-        return false;
-    }
+    // Start clean before first attempt; subsequent retry attempts resume from existing partial bytes!
+    std::remove(dest_path.c_str());
 
-    auto file_write_cb = [](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
-        return std::fwrite(ptr, size, nmemb, static_cast<FILE*>(userdata));
-    };
-    struct ProgCtx { const ProgressCb* cb; };
-    ProgCtx pctx{&progress_cb};
-    auto xfer_cb = [](void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
-        auto* ctx = static_cast<ProgCtx*>(clientp);
-        if (ctx && ctx->cb && *(ctx->cb)) {
-            if (!(*(ctx->cb))(static_cast<int64_t>(dlnow), static_cast<int64_t>(dltotal))) {
-                return 1; // abort transfer
+    // Only request transparent gzip on non-archive text/json endpoints; binary .zip/.ttf files
+    // shouldn't be gzipped so byte-range HTTP 206 resume works cleanly across disconnects.
+    bool is_text_endpoint = (url.size() > 5 && url.compare(url.size() - 5, 5, ".json") == 0);
+
+    const int kMaxAttempts = 4;
+    CURLcode last_rc = CURLE_OK;
+    long last_status = 0;
+
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        int64_t resume_from = 0;
+        if (!is_text_endpoint && attempt > 0) {
+            struct stat st{};
+            if (::stat(dest_path.c_str(), &st) == 0 && st.st_size > 0) {
+                resume_from = static_cast<int64_t>(st.st_size);
             }
         }
-        return 0;
-    };
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "weread4kindle");
-    struct curl_slist* dl_headers = nullptr;
-    for (const auto& kv : extra_headers) {
-        std::string line = kv.first + ": " + kv.second;
-        dl_headers = curl_slist_append(dl_headers, line.c_str());
-    }
-    if (dl_headers) {
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, dl_headers);
-    }
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, static_cast<size_t(*)(char*, size_t, size_t, void*)>(file_write_cb));
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 900L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    std::string ca = find_ca_bundle();
-    if (!ca.empty()) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, ca.c_str());
-    }
-    if (progress_cb) {
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, static_cast<int(*)(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)>(xfer_cb));
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
-    }
-
-    CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (dl_headers) curl_slist_free_all(dl_headers);
-    curl_easy_cleanup(curl);
-    std::fclose(fp);
-
-    if (rc != CURLE_OK || status < 200 || status >= 300) {
-        std::remove(dest_path.c_str());
-        if (err) {
-            *err = (rc != CURLE_OK) ? curl_easy_strerror(rc) : ("HTTP " + std::to_string(status));
+        FILE* fp = std::fopen(dest_path.c_str(), resume_from > 0 ? "r+b" : "wb");
+        if (!fp) {
+            if (err) *err = "Cannot open file for writing: " + dest_path;
+            return false;
         }
-        return false;
+        if (resume_from > 0) {
+            std::fseek(fp, 0, SEEK_END);
+        }
+
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+            std::fclose(fp);
+            if (err) *err = "curl_easy_init failed";
+            return false;
+        }
+
+        struct DlState {
+            FILE* fp;
+            int64_t base_bytes;
+            bool truncated_for_200;
+            const ProgressCb* cb;
+        };
+        DlState state{fp, resume_from, false, &progress_cb};
+
+        auto hdr_cb = [](char* buf, size_t size, size_t nitems, void* userdata) -> size_t {
+            size_t total = size * nitems;
+            auto* st = static_cast<DlState*>(userdata);
+            if (st && st->base_bytes > 0 && !st->truncated_for_200 && total > 12 &&
+                std::strncmp(buf, "HTTP/", 5) == 0) {
+                const char* sp = std::strchr(buf, ' ');
+                if (sp) {
+                    int code = std::atoi(sp + 1);
+                    if (code == 200) {
+                        // Server ignored Range and is sending the full file from byte 0 -> rewind & truncate!
+                        std::fflush(st->fp);
+                        std::rewind(st->fp);
+                        if (::ftruncate(fileno(st->fp), 0) == 0) {
+                            st->base_bytes = 0;
+                            st->truncated_for_200 = true;
+                        }
+                    }
+                }
+            }
+            return total;
+        };
+
+        auto file_write_cb = [](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
+            auto* st = static_cast<DlState*>(userdata);
+            return std::fwrite(ptr, size, nmemb, st->fp);
+        };
+
+        auto xfer_cb = [](void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
+            auto* st = static_cast<DlState*>(clientp);
+            if (st && st->cb && *(st->cb)) {
+                int64_t cur = st->base_bytes + static_cast<int64_t>(dlnow);
+                int64_t tot = (dltotal > 0) ? (st->base_bytes + static_cast<int64_t>(dltotal)) : 0;
+                if (!(*(st->cb))(cur, tot)) {
+                    return 1; // abort transfer
+                }
+            }
+            return 0;
+        };
+
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "weread4kindle");
+        struct curl_slist* dl_headers = nullptr;
+        for (const auto& kv : extra_headers) {
+            std::string line = kv.first + ": " + kv.second;
+            dl_headers = curl_slist_append(dl_headers, line.c_str());
+        }
+        if (dl_headers) {
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, dl_headers);
+        }
+        if (resume_from > 0) {
+            curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(resume_from));
+            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION,
+                             static_cast<size_t(*)(char*, size_t, size_t, void*)>(hdr_cb));
+            curl_easy_setopt(curl, CURLOPT_HEADERDATA, &state);
+        }
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
+                         static_cast<size_t(*)(char*, size_t, size_t, void*)>(file_write_cb));
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        if (is_text_endpoint) {
+            curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        }
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 900L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        std::string ca = find_ca_bundle();
+        if (!ca.empty()) {
+            curl_easy_setopt(curl, CURLOPT_CAINFO, ca.c_str());
+        }
+        if (progress_cb) {
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                             static_cast<int(*)(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)>(xfer_cb));
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &state);
+        }
+
+        last_rc = curl_easy_perform(curl);
+        last_status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &last_status);
+        if (dl_headers) curl_slist_free_all(dl_headers);
+        curl_easy_cleanup(curl);
+        std::fclose(fp);
+
+        if (last_rc == CURLE_OK && (last_status == 200 || last_status == 206 || last_status == 416)) {
+            return true;
+        }
+        if (last_rc == CURLE_ABORTED_BY_CALLBACK) {
+            break; // User cancelled
+        }
+        // Fatal 4xx client error (401/403/404) -> do not waste time retrying same URL
+        if (last_rc == CURLE_OK && last_status >= 400 && last_status < 500 && last_status != 429) {
+            break;
+        }
+        if (attempt + 1 < kMaxAttempts) {
+            log_warn("HttpClient", "Download interrupted (" +
+                     std::string(last_rc != CURLE_OK ? curl_easy_strerror(last_rc) : ("HTTP " + std::to_string(last_status))) +
+                     "), retrying with resume (" + std::to_string(attempt + 2) + "/" + std::to_string(kMaxAttempts) + ")");
+            ::usleep(1800000);
+        }
     }
-    return true;
+
+    std::remove(dest_path.c_str());
+    if (err) {
+        *err = (last_rc != CURLE_OK) ? curl_easy_strerror(last_rc) : ("HTTP " + std::to_string(last_status));
+    }
+    return false;
 }
 
 } // namespace wr
