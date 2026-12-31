@@ -36,6 +36,7 @@ CORE_SRCS := \
 	src/ui/app.cpp \
 	src/ui/login_view.cpp \
 	src/ui/pinyin_engine.cpp \
+	src/ui/pinyin_keyboard.cpp \
 	src/ui/search_view.cpp \
 	src/ui/shelf_view.cpp \
 	src/ui/profile_view.cpp \

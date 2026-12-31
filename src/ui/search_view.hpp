@@ -4,6 +4,7 @@
 #include "render/canvas.hpp"
 #include "render/font_engine.hpp"
 #include "ui/pinyin_engine.hpp"
+#include "ui/pinyin_keyboard.hpp"
 #include "weread/api.hpp"
 #include <string>
 #include <vector>
@@ -27,25 +28,17 @@ public:
     bool shelf_modified() const { return shelf_modified_; }
 
 private:
-    void update_pinyin();
     void run_search(bool hide_kb);
     void filter_shelf_results();
     void handle_keyboard_tap(int x, int y);
-    void render_keyboard(Canvas& canvas);
+    void render_input_bar(Canvas& canvas) const;
     void render_book_detail(Canvas& canvas);
-    void pop_last_utf8_char(std::string& s);
 
     WeReadApi& api_;
     FontEngine& font_;
-    PinyinEngine& pinyin_;
+    PinyinKeyboard kb_;
 
     std::string query_text_;
-    std::string raw_pinyin_;
-    std::string seg_pinyin_;
-    std::vector<std::string> candidates_;
-    int cand_offset_ = 0;
-    bool chinese_mode_ = true;
-    bool shift_on_ = false;
     bool kb_visible_ = true;
 
     std::vector<BookItem> shelf_books_;

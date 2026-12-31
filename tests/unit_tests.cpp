@@ -149,10 +149,19 @@ int main() {
         EXPECT(sync.total_session_seconds() == 10);
     }
 
-    // 7. AOSP Google Pinyin full-sentence & initial-letter decoding
+    // 7. AOSP Google Pinyin full-sentence, frequency memory, prediction & prefix consume
     {
+        ::mkdir("/tmp/weread4kindle_py_test", 0755);
+        std::remove("/tmp/weread4kindle_py_test/user_pinyin_freq.json");
+        std::remove("/tmp/weread4kindle_py_test/user_pinyin.dat");
+        {
+            std::ifstream src("data/dict_pinyin.dat", std::ios::binary);
+            std::ofstream dst("/tmp/weread4kindle_py_test/dict_pinyin.dat", std::ios::binary);
+            dst << src.rdbuf();
+        }
+
         wr::PinyinEngine py;
-        EXPECT(py.init("data"));
+        EXPECT(py.init("/tmp/weread4kindle_py_test"));
         std::string seg;
         std::vector<std::string> cands;
         py.query("santi", seg, cands, 10);
@@ -161,6 +170,22 @@ int main() {
 
         py.query("fcr", seg, cands, 10);
         EXPECT(!cands.empty());
+
+        // Word frequency memory: promoting a custom/lower-ranked word to #1
+        py.record_selection("qianqianyi", "钱谦益");
+        py.query("qianqianyi", seg, cands, 10);
+        EXPECT(!cands.empty());
+        EXPECT(cands[0] == "钱谦益");
+
+        // Next-word association/prediction
+        std::vector<std::string> preds;
+        py.predict("经济", preds, 10);
+        EXPECT(!preds.empty());
+
+        // Partial multi-syllable prefix consumption
+        py.query("jingjixue", seg, cands, 10);
+        std::string rem = py.consume_prefix_pinyin("jingjixue", "经济");
+        EXPECT(rem == "xue");
     }
 
     // 8. StarDict on-disk binary search with 0x00-containing metadata & UTF-8 headwords

@@ -18,7 +18,10 @@ namespace wr {
 ReaderView::ReaderView(WeReadApi& api, DictService& dict, DownloadManager& download_mgr, SyncService& sync, FontEngine& font,
                        PinyinEngine& pinyin, AppConfig& cfg, Display& display, Input& input)
     : api_(api), dict_(dict), download_mgr_(download_mgr), sync_(sync), font_(font), pinyin_(pinyin),
-      cfg_(cfg), display_(display), input_(input) {}
+      cfg_(cfg), display_(display), input_(input), bs_kb_(pinyin, font), th_kb_(pinyin, font) {
+    bs_kb_.configure("搜索", "收起", false);
+    th_kb_.configure("发布", "，", true);
+}
 
 ReaderView::~ReaderView() = default;
 
@@ -42,9 +45,9 @@ bool ReaderView::open_book(const BookItem& book) {
     bookmarks_page_ = 0;
     load_bookmarks();
     bs_query_.clear();
-    bs_raw_pinyin_.clear();
-    bs_seg_pinyin_.clear();
-    bs_candidates_.clear();
+    bs_kb_.reset();
+    bs_fast_kb_dirty_ = false;
+    th_fast_kb_dirty_ = false;
     bs_hits_.clear();
     bs_status_.clear();
     bs_page_ = 0;
@@ -1055,7 +1058,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     if (panel_ == PanelMode::BookSearch) {
         const int W = display_.width();
         const int H = display_.height();
-        const int kb_top = H - 628;
+        const int kb_top = H - PinyinKeyboard::kHeight;
         const bool show_hist_bar = bs_kb_visible_ && !bs_history_.empty();
         const int hist_top = kb_top - 64;
         const int list_bottom = show_hist_bar ? hist_top : (bs_kb_visible_ ? kb_top : H - 118);
@@ -1104,9 +1107,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 for (const auto& chip : bs_history_chips_) {
                     if (ev.x >= chip.x && ev.x <= chip.x + chip.w) {
                         bs_query_ = chip.text;
-                        bs_raw_pinyin_.clear();
-                        bs_seg_pinyin_.clear();
-                        bs_candidates_.clear();
+                        bs_kb_.clear_composing();
                         run_book_search(true);
                         return ReaderAction::None;
                     }
@@ -1144,7 +1145,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     if (panel_ == PanelMode::WriteThought) {
         const int W = display_.width();
         const int H = display_.height();
-        const int kb_top = H - 628;
+        const int kb_top = H - PinyinKeyboard::kHeight;
         if (ev.type == EventType::MenuToggle) {
             panel_ = PanelMode::None;
             turns_since_full_ = cfg_.full_refresh_every;
@@ -1866,9 +1867,91 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
+    // Ultra-fast DU partial-rect refresh during in-book search & thought typing (< 80ms!)
+    if (!force_full_refresh && dirty_ && panel_ == PanelMode::BookSearch && bs_fast_kb_dirty_ && bs_kb_visible_) {
+        dirty_ = false;
+        bs_fast_kb_dirty_ = false;
+        const int W = canvas.width();
+        const int H = canvas.height();
+        int btn_w = 146;
+        int btn_x = W - 40 - btn_w;
+        int box_w = btn_x - 200 - 18;
+        Rect input_r{200, 22, box_w, 72};
+        canvas.fill_rect(input_r.x, input_r.y, input_r.w, input_r.h, 255);
+        canvas.stroke_rect(input_r.x, input_r.y, input_r.w, input_r.h, 2, 0);
+        std::string display_q = bs_query_;
+        if (bs_kb_.has_composing()) {
+            const std::string& py = bs_kb_.segmented_pinyin().empty() ? bs_kb_.raw_pinyin() : bs_kb_.segmented_pinyin();
+            display_q += (display_q.empty() ? "" : " ") + py;
+        }
+        if (display_q.empty()) {
+            font_.draw_text_clipped(canvas, 220, 70, box_w - 40, "在《" + book_.title + "》中搜索...", 28, 95);
+        } else {
+            font_.draw_text_clipped(canvas, 220, 72, box_w - 40, display_q + "|", 34, 0);
+        }
+        if (cfg_.dark_mode) invert_canvas_rect(canvas, input_r.x, input_r.y, input_r.w, input_r.h);
+        display_.present(canvas.data(), RefreshMode::FastPartial, &input_r);
+
+        Rect strip_r{0, H - PinyinKeyboard::kHeight, W, PinyinKeyboard::kTopStripHeight};
+        bs_kb_.render_top_strip(canvas);
+        if (cfg_.dark_mode) invert_canvas_rect(canvas, strip_r.x, strip_r.y, strip_r.w, strip_r.h);
+        display_.present(canvas.data(), RefreshMode::FastPartial, &strip_r);
+        return;
+    }
+
+    if (!force_full_refresh && dirty_ && panel_ == PanelMode::WriteThought && th_fast_kb_dirty_) {
+        dirty_ = false;
+        th_fast_kb_dirty_ = false;
+        const int W = canvas.width();
+        const int H = canvas.height();
+        const int kb_top = H - PinyinKeyboard::kHeight;
+        int box_y = 140 + 136 + 28;
+        int box_h = std::max(140, kb_top - box_y - 24);
+        Rect box_r{48, box_y, W - 96, box_h};
+        canvas.fill_rect(box_r.x, box_r.y, box_r.w, box_r.h, 255);
+        canvas.stroke_rect(box_r.x, box_r.y, box_r.w, box_r.h, 2, 40);
+        std::string body = th_text_;
+        if (th_kb_.has_composing()) {
+            const std::string& py = th_kb_.segmented_pinyin().empty() ? th_kb_.raw_pinyin() : th_kb_.segmented_pinyin();
+            body += (body.empty() ? "" : " ") + py;
+        }
+        if (body.empty()) {
+            font_.draw_text(canvas, 68, box_y + 54, "写下你的想法...", 34, 110);
+        } else {
+            std::string show = body + "|";
+            int tmax = W - 136;
+            size_t pos = 0;
+            int ty = box_y + 52;
+            while (pos < show.size() && ty < box_y + box_h - 16) {
+                size_t ls = pos;
+                int cw = 0;
+                while (pos < show.size()) {
+                    size_t prev = pos;
+                    uint32_t cp = utf8_next(show, pos);
+                    if (cp == 0) break;
+                    int adv = font_.get_glyph(cp, 34).advance_x;
+                    if (cw + adv > tmax && prev > ls) { pos = prev; break; }
+                    cw += adv;
+                }
+                font_.draw_text(canvas, 68, ty, show.substr(ls, pos - ls), 34, 0);
+                ty += 50;
+            }
+        }
+        if (cfg_.dark_mode) invert_canvas_rect(canvas, box_r.x, box_r.y, box_r.w, box_r.h);
+        display_.present(canvas.data(), RefreshMode::FastPartial, &box_r);
+
+        Rect strip_r{0, kb_top, W, PinyinKeyboard::kTopStripHeight};
+        th_kb_.render_top_strip(canvas);
+        if (cfg_.dark_mode) invert_canvas_rect(canvas, strip_r.x, strip_r.y, strip_r.w, strip_r.h);
+        display_.present(canvas.data(), RefreshMode::FastPartial, &strip_r);
+        return;
+    }
+
     if (!dirty_ && !force_full_refresh) return;
     dirty_ = false;
     footer_dirty_ = false;
+    bs_fast_kb_dirty_ = false;
+    th_fast_kb_dirty_ = false;
 
     const int W = canvas.width();
     const int H = canvas.height();
@@ -2956,7 +3039,8 @@ void ReaderView::open_book_search() {
     if (!bs_history_loaded_) load_bs_history();
     panel_ = PanelMode::BookSearch;
     bs_kb_visible_ = true;
-    bs_shift_on_ = false;
+    bs_kb_.reset(true);
+    bs_fast_kb_dirty_ = false;
     dirty_ = true;
 }
 
@@ -2991,27 +3075,9 @@ void ReaderView::record_bs_history(const std::string& q) {
     save_bs_history();
 }
 
-void ReaderView::update_bs_pinyin() {
-    bs_cand_offset_ = 0;
-    if (bs_chinese_mode_ && !bs_raw_pinyin_.empty()) {
-        pinyin_.query(bs_raw_pinyin_, bs_seg_pinyin_, bs_candidates_, 48);
-    } else {
-        bs_seg_pinyin_.clear();
-        bs_candidates_.clear();
-    }
-}
-
 void ReaderView::run_book_search(bool hide_kb) {
-    if (!bs_raw_pinyin_.empty()) {
-        if (bs_chinese_mode_ && !bs_candidates_.empty()) {
-            bs_query_ += bs_candidates_[0];
-        } else {
-            bs_query_ += bs_raw_pinyin_;
-        }
-        bs_raw_pinyin_.clear();
-        bs_seg_pinyin_.clear();
-        bs_candidates_.clear();
-    }
+    bs_kb_.flush_composing(bs_query_);
+    bs_fast_kb_dirty_ = false;
     bs_page_ = 0;
     bs_status_.clear();
     if (bs_query_.empty()) {
@@ -3033,134 +3099,31 @@ void ReaderView::run_book_search(bool hide_kb) {
 }
 
 void ReaderView::handle_bs_keyboard_tap(int x, int y) {
-    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
-    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
-    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
-
-    auto pop_utf8 = [](std::string& s) {
-        if (s.empty()) return;
-        size_t i = s.size() - 1;
-        while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
-        s.erase(i);
-    };
-
-    const int W = display_.width();
-    const int H = display_.height();
-    const int kKbTop = H - 628;
-
-    // 1. Candidate bar (6 large numbered candidates)
-    if (y >= kKbTop && y < kKbTop + 104) {
-        if (bs_candidates_.empty()) return;
-        if (x < 48) {
-            bs_cand_offset_ = std::max(0, bs_cand_offset_ - 6);
-            dirty_ = true;
-            return;
-        }
-        if (x > W - 48) {
-            if (bs_cand_offset_ + 6 < static_cast<int>(bs_candidates_.size())) {
-                bs_cand_offset_ += 6;
-                dirty_ = true;
-            }
-            return;
-        }
-        int slot = (x - 48) * 6 / std::max(1, W - 96);
-        int idx = bs_cand_offset_ + std::clamp(slot, 0, 5);
-        if (idx < static_cast<int>(bs_candidates_.size())) {
-            bs_query_ += bs_candidates_[static_cast<size_t>(idx)];
-            bs_raw_pinyin_.clear();
-            bs_seg_pinyin_.clear();
-            bs_candidates_.clear();
-            // Instant search as soon as a Chinese word is chosen!
-            run_book_search(false);
-        }
-        return;
-    }
-
-    // 2. QWERTY rows
-    if (y >= kKbTop + 108 && y < kKbTop + 494) {
-        auto push_letter = [&](char c) {
-            if (bs_chinese_mode_) {
-                bs_raw_pinyin_.push_back(c);
-                update_bs_pinyin();
-                dirty_ = true;
-            } else {
-                if (bs_shift_on_ && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-                bs_query_.push_back(c);
-                if (bs_query_.size() >= 2) run_book_search(false);
-                else dirty_ = true;
-            }
-        };
-        int row = (y - (kKbTop + 108)) / 128;
-        if (row == 0) {
-            int col = std::clamp((x - 16) * 10 / (W - 32), 0, 9);
-            push_letter(kRow0[col][0]);
-        } else if (row == 1) {
-            int col = std::clamp((x - 56) * 9 / (W - 112), 0, 8);
-            push_letter(kRow1[col][0]);
-        } else if (row == 2) {
-            int side_w = (W - 32 - 8 * 8) * 14 / 100;
-            int left_end = 16 + side_w + 4;
-            int right_start = W - 16 - side_w - 4;
-            if (x < left_end) {
-                if (bs_chinese_mode_) {
-                    if (!bs_raw_pinyin_.empty()) { bs_query_ += bs_raw_pinyin_; bs_raw_pinyin_.clear(); }
-                    bs_chinese_mode_ = false;
-                    bs_shift_on_ = true;
-                    update_bs_pinyin();
-                } else {
-                    bs_shift_on_ = !bs_shift_on_;
-                }
-                dirty_ = true;
-            } else if (x >= right_start) {
-                if (!bs_raw_pinyin_.empty()) {
-                    bs_raw_pinyin_.pop_back();
-                    update_bs_pinyin();
-                    dirty_ = true;
-                } else {
-                    pop_utf8(bs_query_);
-                    if (!bs_query_.empty()) run_book_search(false);
-                    else { bs_hits_.clear(); bs_status_.clear(); dirty_ = true; }
-                }
-            } else {
-                int mid_w = std::max(1, right_start - left_end);
-                int col = std::clamp((x - left_end) * 7 / mid_w, 0, 6);
-                push_letter(kRow2[col][0]);
-            }
-        }
-        return;
-    }
-
-    // 3. Bottom action row: [中/英] [清空] [空格] [收起] [搜索]
-    if (y >= kKbTop + 494) {
-        if (x < W * 18 / 100) {
-            if (!bs_raw_pinyin_.empty()) { bs_query_ += bs_raw_pinyin_; bs_raw_pinyin_.clear(); }
-            bs_chinese_mode_ = !bs_chinese_mode_;
-            if (bs_chinese_mode_) bs_shift_on_ = false;
-            update_bs_pinyin();
-            dirty_ = true;
-        } else if (x < W * 33 / 100) {
-            bs_query_.clear();
-            bs_raw_pinyin_.clear();
+    KbEvent ke = bs_kb_.handle_tap(x, y, display_.width(), display_.height(), bs_query_);
+    if (ke == KbEvent::ComposingChanged) {
+        dirty_ = true;
+        bs_fast_kb_dirty_ = true;
+    } else if (ke == KbEvent::ModeChanged) {
+        dirty_ = true;
+        bs_fast_kb_dirty_ = false;
+    } else if (ke == KbEvent::TextChanged) {
+        if (bs_query_.empty()) {
             bs_hits_.clear();
             bs_status_.clear();
-            update_bs_pinyin();
             dirty_ = true;
-        } else if (x < W * 63 / 100) {
-            if (bs_chinese_mode_ && !bs_candidates_.empty()) {
-                bs_query_ += bs_candidates_[0];
-                bs_raw_pinyin_.clear();
-                update_bs_pinyin();
-                run_book_search(false);
-            } else {
-                bs_query_.push_back(' ');
-                dirty_ = true;
-            }
-        } else if (x < W * 79 / 100) {
-            bs_kb_visible_ = false;
-            dirty_ = true;
+            bs_fast_kb_dirty_ = false;
+        } else if (!bs_kb_.has_composing() && (bs_kb_.is_chinese_mode() || bs_query_.size() >= 2)) {
+            run_book_search(false);
         } else {
-            run_book_search(true);
+            dirty_ = true;
+            bs_fast_kb_dirty_ = true;
         }
+    } else if (ke == KbEvent::Dismiss) {
+        bs_kb_visible_ = false;
+        dirty_ = true;
+        bs_fast_kb_dirty_ = false;
+    } else if (ke == KbEvent::Submit) {
+        run_book_search(true);
     }
 }
 
@@ -3605,12 +3568,8 @@ void ReaderView::open_write_thought(const std::string& quote, int ch_start, int 
     if (!pinyin_.ready()) pinyin_.init(cfg_.data_dir);
     th_quote_ = quote;
     th_text_.clear();
-    th_raw_pinyin_.clear();
-    th_seg_pinyin_.clear();
-    th_candidates_.clear();
-    th_cand_offset_ = 0;
-    th_chinese_mode_ = true;
-    th_shift_on_ = false;
+    th_kb_.reset(false);
+    th_fast_kb_dirty_ = false;
     th_start_off_ = ch_start;
     th_end_off_ = ch_end;
     panel_ = PanelMode::WriteThought;
@@ -3618,13 +3577,8 @@ void ReaderView::open_write_thought(const std::string& quote, int ch_start, int 
 }
 
 void ReaderView::submit_thought() {
-    if (!th_raw_pinyin_.empty()) {
-        if (th_chinese_mode_ && !th_candidates_.empty()) th_text_ += th_candidates_[0];
-        else th_text_ += th_raw_pinyin_;
-        th_raw_pinyin_.clear();
-        th_seg_pinyin_.clear();
-        th_candidates_.clear();
-    }
+    th_kb_.flush_composing(th_text_);
+    th_fast_kb_dirty_ = false;
     if (th_text_.empty()) {
         toast_msg_ = "请输入想法内容";
         panel_ = PanelMode::None;
@@ -3657,133 +3611,22 @@ void ReaderView::submit_thought() {
 }
 
 void ReaderView::handle_thought_keyboard_tap(int x, int y) {
-    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
-    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
-    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
-
-    auto update_py = [&]() {
-        th_cand_offset_ = 0;
-        if (th_chinese_mode_ && !th_raw_pinyin_.empty()) {
-            pinyin_.query(th_raw_pinyin_, th_seg_pinyin_, th_candidates_, 48);
-        } else {
-            th_seg_pinyin_.clear();
-            th_candidates_.clear();
-        }
-    };
-    auto pop_utf8 = [](std::string& s) {
-        if (s.empty()) return;
-        size_t i = s.size() - 1;
-        while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
-        s.erase(i);
-    };
-
-    const int W = display_.width();
-    const int H = display_.height();
-    const int kKbTop = H - 628;
-
-    if (y >= kKbTop && y < kKbTop + 104) {
-        if (th_candidates_.empty()) return;
-        if (x < 48) { th_cand_offset_ = std::max(0, th_cand_offset_ - 6); dirty_ = true; return; }
-        if (x > W - 48) {
-            if (th_cand_offset_ + 6 < static_cast<int>(th_candidates_.size())) { th_cand_offset_ += 6; dirty_ = true; }
-            return;
-        }
-        int slot = (x - 48) * 6 / std::max(1, W - 96);
-        int idx = th_cand_offset_ + std::clamp(slot, 0, 5);
-        if (idx < static_cast<int>(th_candidates_.size())) {
-            th_text_ += th_candidates_[static_cast<size_t>(idx)];
-            th_raw_pinyin_.clear();
-            th_seg_pinyin_.clear();
-            th_candidates_.clear();
-            dirty_ = true;
-        }
-        return;
-    }
-
-    if (y >= kKbTop + 108 && y < kKbTop + 494) {
-        auto push_letter = [&](char c) {
-            if (th_chinese_mode_) { th_raw_pinyin_.push_back(c); update_py(); }
-            else {
-                if (th_shift_on_ && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-                th_text_.push_back(c);
-            }
-            dirty_ = true;
-        };
-        int row = (y - (kKbTop + 108)) / 128;
-        if (row == 0) {
-            push_letter(kRow0[std::clamp((x - 16) * 10 / (W - 32), 0, 9)][0]);
-        } else if (row == 1) {
-            push_letter(kRow1[std::clamp((x - 56) * 9 / (W - 112), 0, 8)][0]);
-        } else if (row == 2) {
-            int side_w = (W - 32 - 8 * 8) * 14 / 100;
-            int left_end = 16 + side_w + 4;
-            int right_start = W - 16 - side_w - 4;
-            if (x < left_end) {
-                if (th_chinese_mode_) {
-                    if (!th_raw_pinyin_.empty()) { th_text_ += th_raw_pinyin_; th_raw_pinyin_.clear(); }
-                    th_chinese_mode_ = false;
-                    th_shift_on_ = true;
-                    update_py();
-                } else {
-                    th_shift_on_ = !th_shift_on_;
-                }
-                dirty_ = true;
-            } else if (x >= right_start) {
-                if (!th_raw_pinyin_.empty()) { th_raw_pinyin_.pop_back(); update_py(); }
-                else { pop_utf8(th_text_); }
-                dirty_ = true;
-            } else {
-                int mid_w = std::max(1, right_start - left_end);
-                push_letter(kRow2[std::clamp((x - left_end) * 7 / mid_w, 0, 6)][0]);
-            }
-        }
-        return;
-    }
-
-    // Bottom action row: [中/英] [清空] [空格] [，。] [发布]
-    if (y >= kKbTop + 494) {
-        if (x < W * 18 / 100) {
-            if (!th_raw_pinyin_.empty()) { th_text_ += th_raw_pinyin_; th_raw_pinyin_.clear(); }
-            th_chinese_mode_ = !th_chinese_mode_;
-            if (th_chinese_mode_) th_shift_on_ = false;
-            update_py();
-            dirty_ = true;
-        } else if (x < W * 33 / 100) {
-            th_text_.clear();
-            th_raw_pinyin_.clear();
-            update_py();
-            dirty_ = true;
-        } else if (x < W * 63 / 100) {
-            if (th_chinese_mode_ && !th_candidates_.empty()) {
-                th_text_ += th_candidates_[0];
-                th_raw_pinyin_.clear();
-                update_py();
-            } else {
-                th_text_.push_back(' ');
-            }
-            dirty_ = true;
-        } else if (x < W * 79 / 100) {
-            if (!th_raw_pinyin_.empty() && th_chinese_mode_ && !th_candidates_.empty()) {
-                th_text_ += th_candidates_[0];
-                th_raw_pinyin_.clear();
-                update_py();
-            }
-            th_text_ += "，";
-            dirty_ = true;
-        } else {
-            submit_thought();
-        }
+    KbEvent ke = th_kb_.handle_tap(x, y, display_.width(), display_.height(), th_text_);
+    if (ke == KbEvent::ComposingChanged || ke == KbEvent::TextChanged) {
+        dirty_ = true;
+        th_fast_kb_dirty_ = true;
+    } else if (ke == KbEvent::ModeChanged) {
+        dirty_ = true;
+        th_fast_kb_dirty_ = false;
+    } else if (ke == KbEvent::Submit) {
+        submit_thought();
     }
 }
 
 void ReaderView::render_write_thought(Canvas& canvas) {
-    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
-    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
-    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
-
     const int W = canvas.width();
     const int H = canvas.height();
-    const int kb_top = H - 628;
+    const int kb_top = H - PinyinKeyboard::kHeight;
     canvas.clear(255);
 
     // Top bar: [‹ 取消]   写想法   [发布]
@@ -3821,7 +3664,10 @@ void ReaderView::render_write_thought(Canvas& canvas) {
 
     // Thought text input area
     std::string body = th_text_;
-    if (!th_raw_pinyin_.empty()) body += (body.empty() ? "" : " ") + th_raw_pinyin_;
+    if (th_kb_.has_composing()) {
+        const std::string& py = th_kb_.segmented_pinyin().empty() ? th_kb_.raw_pinyin() : th_kb_.segmented_pinyin();
+        body += (body.empty() ? "" : " ") + py;
+    }
     int box_h = std::max(140, kb_top - y - 24);
     canvas.stroke_rect(48, y, W - 96, box_h, 2, 40);
     if (body.empty()) {
@@ -3847,79 +3693,13 @@ void ReaderView::render_write_thought(Canvas& canvas) {
         }
     }
 
-    // Built-in Google Pinyin keyboard (6 large 38px numbered candidates + Shift + fuzzy pinyin)
-    const int top = kb_top;
-    canvas.fill_rect(0, top, W, H - top, 240);
-    canvas.fill_rect(0, top, W, 3, 0);
-    canvas.fill_rect(0, top + 3, W, 96, 255);
-    font_.draw_text(canvas, 14, top + 68, "‹", 42, th_cand_offset_ > 0 ? 0 : 180);
-    font_.draw_text(canvas, W - 36, top + 68, "›", 42,
-                    th_cand_offset_ + 6 < static_cast<int>(th_candidates_.size()) ? 0 : 180);
-    int slot_w = (W - 96) / 6;
-    for (int i = 0; i < 6; ++i) {
-        size_t idx = static_cast<size_t>(th_cand_offset_ + i);
-        if (idx >= th_candidates_.size()) break;
-        int cx = 48 + i * slot_w;
-        if (i > 0) canvas.draw_vline(cx, top + 20, 62, 190);
-        std::string num = std::to_string(i + 1) + ".";
-        int nw = font_.measure_width(num, 26);
-        int cw = font_.measure_width(th_candidates_[idx], 38);
-        int sx = cx + std::max(6, (slot_w - (nw + 2 + cw)) / 2);
-        font_.draw_text(canvas, sx, top + 66, num, 26, 70);
-        font_.draw_text_clipped(canvas, sx + nw + 2, top + 68,
-                                std::max(40, cx + slot_w - (sx + nw + 2) - 4),
-                                th_candidates_[idx], 38, 0);
-    }
-    canvas.draw_hline(0, top + 100, W, 120);
-
-    auto draw_key = [&](int x, int yk, int w, int h, const std::string& lbl, int font_px,
-                        bool inverted = false, bool fn = false) {
-        uint8_t bg = inverted ? 0 : (fn ? 228 : 255);
-        uint8_t fg = inverted ? 255 : 0;
-        canvas.fill_rect(x, yk, w, h, bg);
-        canvas.stroke_rect(x, yk, w, h, 2, 0);
-        int tw = font_.measure_width(lbl, font_px);
-        font_.draw_text(canvas, x + (w - tw) / 2, yk + h / 2 + font_px * 35 / 100, lbl, font_px, fg);
-    };
-    bool show_upper = (!th_chinese_mode_ && th_shift_on_);
-    auto key_label = [&](const char* lower) -> std::string {
-        if (show_upper && lower[0] >= 'a' && lower[0] <= 'z') {
-            return std::string(1, static_cast<char>(lower[0] - 'a' + 'A'));
-        }
-        return std::string(lower);
-    };
-
-    int kw0 = (W - 32 - 9 * 8) / 10;
-    for (int i = 0; i < 10; ++i) draw_key(16 + i * (kw0 + 8), top + 114, kw0, 114, key_label(kRow0[i]), 44);
-    int kw1 = (W - 112 - 8 * 8) / 9;
-    for (int i = 0; i < 9; ++i) draw_key(56 + i * (kw1 + 8), top + 242, kw1, 114, key_label(kRow1[i]), 44);
-    int side_w = (W - 32 - 8 * 8) * 14 / 100;
-    int kw2 = (W - 32 - 2 * side_w - 8 * 8) / 7;
-    draw_key(16, top + 370, side_w, 114, "大写", 34, show_upper, true);
-    int r2_x = 16 + side_w + 8;
-    for (int i = 0; i < 7; ++i) draw_key(r2_x + i * (kw2 + 8), top + 370, kw2, 114, key_label(kRow2[i]), 44);
-    int bk_x = r2_x + 7 * (kw2 + 8);
-    draw_key(bk_x, top + 370, W - 16 - bk_x, 114, "退格", 34, false, true);
-
-    int by = top + 498;
-    int b0 = W * 16 / 100, b1 = W * 14 / 100, b2 = W * 30 / 100, b3 = W * 15 / 100;
-    int x0 = 16, x1 = x0 + b0 + 10, x2 = x1 + b1 + 10, x3 = x2 + b2 + 10, x4 = x3 + b3 + 10;
-    int b4 = W - 16 - x4;
-    draw_key(x0, by, b0, 114, th_chinese_mode_ ? "中/英" : "英/中", 36, false, true);
-    draw_key(x1, by, b1, 114, "清空", 36, false, true);
-    draw_key(x2, by, b2, 114, "空格", 36, false, false);
-    draw_key(x3, by, b3, 114, "，", 40, false, true);
-    draw_key(x4, by, b4, 114, "发布", 36, true, true);
+    th_kb_.render(canvas);
 }
 
 void ReaderView::render_book_search(Canvas& canvas) {
-    static const char* kRow0[10] = {"q","w","e","r","t","y","u","i","o","p"};
-    static const char* kRow1[9]  = {"a","s","d","f","g","h","j","k","l"};
-    static const char* kRow2[7]  = {"z","x","c","v","b","n","m"};
-
     const int W = canvas.width();
     const int H = canvas.height();
-    const int kb_top = H - 628;
+    const int kb_top = H - PinyinKeyboard::kHeight;
     canvas.clear(255);
 
     // Top search bar
@@ -3929,7 +3709,10 @@ void ReaderView::render_book_search(Canvas& canvas) {
     int box_w = btn_x - 200 - 18;
     canvas.stroke_rect(200, 22, box_w, 72, 2, 0);
     std::string display_q = bs_query_;
-    if (!bs_raw_pinyin_.empty()) display_q += (display_q.empty() ? "" : " ") + bs_raw_pinyin_;
+    if (bs_kb_.has_composing()) {
+        const std::string& py = bs_kb_.segmented_pinyin().empty() ? bs_kb_.raw_pinyin() : bs_kb_.segmented_pinyin();
+        display_q += (display_q.empty() ? "" : " ") + py;
+    }
     if (display_q.empty()) {
         font_.draw_text_clipped(canvas, 220, 70, box_w - 40, "在《" + book_.title + "》中搜索...", 28, 95);
     } else {
@@ -4002,70 +3785,7 @@ void ReaderView::render_book_search(Canvas& canvas) {
     }
 
     if (bs_kb_visible_) {
-        const int top = kb_top;
-        canvas.fill_rect(0, top, W, H - top, 240);
-        canvas.fill_rect(0, top, W, 3, 0);
-
-        // Candidate bar (6 large 38px numbered candidates, no black highlight)
-        canvas.fill_rect(0, top + 3, W, 96, 255);
-        font_.draw_text(canvas, 14, top + 68, "‹", 42, bs_cand_offset_ > 0 ? 0 : 180);
-        font_.draw_text(canvas, W - 36, top + 68, "›", 42,
-                        bs_cand_offset_ + 6 < static_cast<int>(bs_candidates_.size()) ? 0 : 180);
-        int slot_w = (W - 96) / 6;
-        for (int i = 0; i < 6; ++i) {
-            size_t idx = static_cast<size_t>(bs_cand_offset_ + i);
-            if (idx >= bs_candidates_.size()) break;
-            int cx = 48 + i * slot_w;
-            if (i > 0) canvas.draw_vline(cx, top + 20, 62, 190);
-            std::string num = std::to_string(i + 1) + ".";
-            int nw = font_.measure_width(num, 26);
-            int cw = font_.measure_width(bs_candidates_[idx], 38);
-            int sx = cx + std::max(6, (slot_w - (nw + 2 + cw)) / 2);
-            font_.draw_text(canvas, sx, top + 66, num, 26, 70);
-            font_.draw_text_clipped(canvas, sx + nw + 2, top + 68,
-                                    std::max(40, cx + slot_w - (sx + nw + 2) - 4),
-                                    bs_candidates_[idx], 38, 0);
-        }
-        canvas.draw_hline(0, top + 100, W, 120);
-
-        auto draw_key = [&](int x, int y, int w, int h, const std::string& lbl, int font_px,
-                            bool inverted = false, bool fn = false) {
-            uint8_t bg = inverted ? 0 : (fn ? 228 : 255);
-            uint8_t fg = inverted ? 255 : 0;
-            canvas.fill_rect(x, y, w, h, bg);
-            canvas.stroke_rect(x, y, w, h, 2, 0);
-            int tw = font_.measure_width(lbl, font_px);
-            font_.draw_text(canvas, x + (w - tw) / 2, y + h / 2 + font_px * 35 / 100, lbl, font_px, fg);
-        };
-        bool show_upper = (!bs_chinese_mode_ && bs_shift_on_);
-        auto key_label = [&](const char* lower) -> std::string {
-            if (show_upper && lower[0] >= 'a' && lower[0] <= 'z') {
-                return std::string(1, static_cast<char>(lower[0] - 'a' + 'A'));
-            }
-            return std::string(lower);
-        };
-
-        int kw0 = (W - 32 - 9 * 8) / 10;
-        for (int i = 0; i < 10; ++i) draw_key(16 + i * (kw0 + 8), top + 114, kw0, 114, key_label(kRow0[i]), 44);
-        int kw1 = (W - 112 - 8 * 8) / 9;
-        for (int i = 0; i < 9; ++i) draw_key(56 + i * (kw1 + 8), top + 242, kw1, 114, key_label(kRow1[i]), 44);
-        int side_w = (W - 32 - 8 * 8) * 14 / 100;
-        int kw2 = (W - 32 - 2 * side_w - 8 * 8) / 7;
-        draw_key(16, top + 370, side_w, 114, "大写", 34, show_upper, true);
-        int r2_x = 16 + side_w + 8;
-        for (int i = 0; i < 7; ++i) draw_key(r2_x + i * (kw2 + 8), top + 370, kw2, 114, key_label(kRow2[i]), 44);
-        int bk_x = r2_x + 7 * (kw2 + 8);
-        draw_key(bk_x, top + 370, W - 16 - bk_x, 114, "退格", 34, false, true);
-
-        int by = top + 498;
-        int b0 = W * 16 / 100, b1 = W * 14 / 100, b2 = W * 30 / 100, b3 = W * 15 / 100;
-        int x0 = 16, x1 = x0 + b0 + 10, x2 = x1 + b1 + 10, x3 = x2 + b2 + 10, x4 = x3 + b3 + 10;
-        int b4 = W - 16 - x4;
-        draw_key(x0, by, b0, 114, bs_chinese_mode_ ? "中/英" : "英/中", 36, false, true);
-        draw_key(x1, by, b1, 114, "清空", 36, false, true);
-        draw_key(x2, by, b2, 114, "空格", 36, false, false);
-        draw_key(x3, by, b3, 114, "收起", 36, false, true);
-        draw_key(x4, by, b4, 114, "搜索", 36, true, true);
+        bs_kb_.render(canvas);
     } else {
         canvas.draw_hline(0, H - 110, W, 140);
         int max_pages = std::max(1, static_cast<int>((bs_hits_.size() + per_page - 1) / per_page));

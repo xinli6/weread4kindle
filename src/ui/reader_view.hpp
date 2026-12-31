@@ -7,6 +7,7 @@
 #include "render/image.hpp"
 #include "render/paginator.hpp"
 #include "ui/pinyin_engine.hpp"
+#include "ui/pinyin_keyboard.hpp"
 #include "weread/api.hpp"
 #include "weread/dict_service.hpp"
 #include "weread/dict_wifi_server.hpp"
@@ -95,7 +96,6 @@ private:
     void load_bs_history();
     void save_bs_history() const;
     void record_bs_history(const std::string& q);
-    void update_bs_pinyin();
     void run_book_search(bool hide_kb);
     void handle_bs_keyboard_tap(int x, int y);
     void jump_to_search_hit(const BookSearchHit& hit, int hit_idx = -1, bool preserve_jump_back = false);
@@ -188,14 +188,10 @@ private:
     int bookmarks_page_ = 0;
 
     // In-book full-text instant search state
+    PinyinKeyboard bs_kb_;
     std::string bs_query_;
-    std::string bs_raw_pinyin_;
-    std::string bs_seg_pinyin_;
-    std::vector<std::string> bs_candidates_;
-    int bs_cand_offset_ = 0;
-    bool bs_chinese_mode_ = true;
-    bool bs_shift_on_ = false;
     bool bs_kb_visible_ = true;
+    bool bs_fast_kb_dirty_ = false;
     std::vector<BookSearchHit> bs_hits_;
     int bs_page_ = 0;
     int bs_active_hit_idx_ = -1;
@@ -253,14 +249,10 @@ private:
     int detail_intro_page_ = 0;
 
     // Write Thought composer state
+    PinyinKeyboard th_kb_;
     std::string th_quote_;
     std::string th_text_;
-    std::string th_raw_pinyin_;
-    std::string th_seg_pinyin_;
-    std::vector<std::string> th_candidates_;
-    int th_cand_offset_ = 0;
-    bool th_chinese_mode_ = true;
-    bool th_shift_on_ = false;
+    bool th_fast_kb_dirty_ = false;
     int th_start_off_ = 0;
     int th_end_off_ = 0;
     int turns_since_full_ = 0;
