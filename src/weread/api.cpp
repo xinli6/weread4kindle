@@ -1984,6 +1984,15 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
                 n.thought = std::move(content);
                 n.range_start = parse_range_start(rev["range"].as_string());
                 n.create_time = rev["createTime"].as_int64(0);
+                auto read_count = [](const Json& a, const Json& b, const char* k1, const char* k2) -> int {
+                    if (a[k1].is_number()) return a[k1].as_int(0);
+                    if (a[k2].is_number()) return a[k2].as_int(0);
+                    if (b[k1].is_number()) return b[k1].as_int(0);
+                    if (b[k2].is_number()) return b[k2].as_int(0);
+                    return 0;
+                };
+                n.likes_count = std::max(0, read_count(entry, rev, "likesCount", "likeCount"));
+                n.comments_count = std::max(0, read_count(entry, rev, "commentsCount", "commentCount"));
                 out.push_back(std::move(n));
             }
         }
@@ -2092,6 +2101,8 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
                         n.thought = std::move(th);
                         n.range_start = it["rangeStart"].as_int(-1);
                         n.create_time = it["createTime"].as_int64(0);
+                        n.likes_count = it["likesCount"].as_int(0);
+                        n.comments_count = it["commentsCount"].as_int(0);
                         out.push_back(std::move(n));
                     }
                 }
@@ -2127,6 +2138,8 @@ bool WeReadApi::fetch_book_notes(const std::string& book_id, const std::vector<C
                 n.thought = it["thought"].as_string();
                 n.range_start = it["rangeStart"].as_int(-1);
                 n.create_time = it["createTime"].as_int64(0);
+                n.likes_count = it["likesCount"].as_int(0);
+                n.comments_count = it["commentsCount"].as_int(0);
                 out.push_back(std::move(n));
             }
             return true;
@@ -2154,11 +2167,105 @@ void WeReadApi::save_book_notes(const std::string& book_id, const std::vector<Bo
         it["thought"] = n.thought;
         it["rangeStart"] = n.range_start;
         it["createTime"] = n.create_time;
+        if (n.likes_count > 0) it["likesCount"] = n.likes_count;
+        if (n.comments_count > 0) it["commentsCount"] = n.comments_count;
         arr.push_back(std::move(it));
     }
     cj["notes"] = std::move(arr);
     std::ofstream ofs(cache_path);
     if (ofs.is_open()) ofs << cj.dump();
+}
+
+bool WeReadApi::fetch_review_comments(const std::string& review_id,
+                                      int& out_likes_count,
+                                      int& out_comments_count,
+                                      std::vector<ReviewCommentItem>& out_comments,
+                                      std::string* err) {
+    out_comments.clear();
+    if (review_id.empty()) return false;
+    if (!http_.has_network_route()) {
+        if (err) *err = "离线模式，无法加载评论";
+        return false;
+    }
+
+    auto fetch_json = [&](const std::string& url, Json& parsed) -> bool {
+        auto r = http_.get(url);
+        if (!r.ok() || !Json::parse(r.body, parsed) || !parsed.is_object()) return false;
+        int ec = parsed["errCode"].as_int(0);
+        if (ec == 0) ec = parsed["errcode"].as_int(0);
+        if (ec == -2012 && try_renew_session()) {
+            r = http_.get(url);
+            if (!r.ok() || !Json::parse(r.body, parsed) || !parsed.is_object()) return false;
+            ec = parsed["errCode"].as_int(0);
+            if (ec == 0) ec = parsed["errcode"].as_int(0);
+        }
+        return ec == 0;
+    };
+
+    std::string enc_rid = weread_percent_encode(review_id);
+    const std::string urls[] = {
+        "https://weread.qq.com/web/review/single?reviewId=" + enc_rid + "&commentsCount=30&likesCount=10",
+        "https://i.weread.qq.com/review/single?reviewId=" + enc_rid + "&commentsCount=30&likesCount=10",
+        "https://weread.qq.com/web/review/comments?reviewId=" + enc_rid + "&count=30&maxIdx=0"
+    };
+
+    Json j;
+    bool ok = false;
+    for (const auto& u : urls) {
+        if (fetch_json(u, j)) {
+            ok = true;
+            break;
+        }
+    }
+    if (!ok) {
+        if (err) *err = "评论加载失败";
+        return false;
+    }
+
+    const Json& root = j["data"].is_object() ? j["data"] : j;
+    const Json& rev = root["review"].is_object() ? root["review"] : root;
+
+    auto read_count = [](const Json& a, const Json& b, const char* k1, const char* k2, int fallback) -> int {
+        if (a[k1].is_number()) return std::max(0, a[k1].as_int(fallback));
+        if (a[k2].is_number()) return std::max(0, a[k2].as_int(fallback));
+        if (b[k1].is_number()) return std::max(0, b[k1].as_int(fallback));
+        if (b[k2].is_number()) return std::max(0, b[k2].as_int(fallback));
+        return fallback;
+    };
+    out_likes_count = read_count(root, rev, "likesCount", "likeCount", out_likes_count);
+    out_comments_count = read_count(root, rev, "commentsCount", "commentCount", out_comments_count);
+
+    const Json* arr_ptr = nullptr;
+    if (root["comments"].is_array()) arr_ptr = &root["comments"];
+    else if (rev["comments"].is_array()) arr_ptr = &rev["comments"];
+    else if (root["commentList"].is_array()) arr_ptr = &root["commentList"];
+
+    if (arr_ptr) {
+        for (const auto& c : arr_ptr->as_array()) {
+            if (!c.is_object()) continue;
+            const Json& item = c["comment"].is_object() ? c["comment"] : c;
+            std::string content = item["content"].as_string();
+            if (content.empty()) continue;
+
+            ReviewCommentItem rc;
+            if (item["author"].is_object()) rc.author_name = item["author"]["name"].as_string();
+            if (rc.author_name.empty() && c["author"].is_object()) rc.author_name = c["author"]["name"].as_string();
+            if (rc.author_name.empty()) rc.author_name = item["authorName"].as_string();
+            if (rc.author_name.empty()) rc.author_name = item["nickName"].as_string();
+            if (rc.author_name.empty()) rc.author_name = "书友";
+
+            if (item["replyAuthor"].is_object()) rc.reply_to_name = item["replyAuthor"]["name"].as_string();
+            else if (item["toUser"].is_object()) rc.reply_to_name = item["toUser"]["name"].as_string();
+
+            rc.content = std::move(content);
+            rc.create_time = item["createTime"].as_int64(0);
+            out_comments.push_back(std::move(rc));
+        }
+    }
+    if (out_comments_count < static_cast<int>(out_comments.size())) {
+        out_comments_count = static_cast<int>(out_comments.size());
+    }
+    return true;
 }
 
 bool WeReadApi::fetch_page_bookmarks(const std::string& book_id, const std::vector<ChapterInfo>& chapters,

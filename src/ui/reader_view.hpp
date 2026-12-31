@@ -130,6 +130,7 @@ private:
     void invert_active_selection(Canvas& canvas) const;
     void draw_selection_handles(Canvas& canvas) const;
     void draw_selection_menu(Canvas& canvas);
+    void open_note_detail(int note_idx);
     void render_note_detail_panel(Canvas& canvas);
     Rect selection_menu_rect() const;
 
@@ -236,6 +237,9 @@ private:
     std::vector<PageCharBox> page_chars_;
     std::vector<PageNoteBox> page_note_boxes_;
     int active_note_idx_ = -1;
+    std::vector<ReviewCommentItem> note_comments_;
+    int note_comments_page_ = 0;
+    std::string note_comments_err_;
     std::string page_plain_text_;
     int page_chars_chapter_ = -1;
     int page_chars_page_ = -1;

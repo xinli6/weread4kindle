@@ -92,14 +92,23 @@ struct PageBookmarkItem {
     int64_t created_at = 0;
 };
 
+struct ReviewCommentItem {
+    std::string author_name;
+    std::string reply_to_name;
+    std::string content;
+    int64_t create_time = 0;
+};
+
 struct BookNoteItem {
-    std::string bookmark_id; // WeRead bookmarkId (for deletion/sync)
+    std::string bookmark_id; // WeRead bookmarkId / reviewId (for deletion/sync/comments)
     int chapter_uid = 0;
     std::string chapter_title;
     std::string mark_text;   // Highlighted passage from the book
     std::string thought;     // User's personal note/comment (empty for pure highlight)
     int range_start = -1;    // Character offset within chapter (from WeRead "range", -1 if unknown)
     int64_t create_time = 0;
+    int likes_count = 0;     // Number of likes on this thought
+    int comments_count = 0;  // Number of comments on this thought
 };
 
 struct UserProfile {
@@ -195,6 +204,11 @@ public:
     bool fetch_book_notes(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
                           std::vector<BookNoteItem>& out, std::string* err = nullptr);
     void save_book_notes(const std::string& book_id, const std::vector<BookNoteItem>& notes) const;
+    bool fetch_review_comments(const std::string& review_id,
+                               int& out_likes_count,
+                               int& out_comments_count,
+                               std::vector<ReviewCommentItem>& out_comments,
+                               std::string* err = nullptr);
     bool fetch_page_bookmarks(const std::string& book_id, const std::vector<ChapterInfo>& chapters,
                               std::vector<PageBookmarkItem>& out, std::string* err = nullptr);
     bool add_page_bookmark(const std::string& book_id, int chapter_uid, int chapter_idx, int64_t book_version,

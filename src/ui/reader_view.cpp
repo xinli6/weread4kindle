@@ -1193,15 +1193,29 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
     if (panel_ == PanelMode::NoteDetail) {
         const int W = display_.width();
         const int H = display_.height();
+        const bool is_thought = (active_note_idx_ >= 0 && active_note_idx_ < static_cast<int>(notes_.size()) &&
+                                 !notes_[static_cast<size_t>(active_note_idx_)].thought.empty());
+        constexpr int kCommentsPerPage = 2;
+        const int max_cpage = std::max(1, static_cast<int>((note_comments_.size() + kCommentsPerPage - 1) / kCommentsPerPage));
+
         if (ev.type == EventType::MenuToggle || ev.type == EventType::Quit) {
             panel_ = PanelMode::None;
             active_note_idx_ = -1;
             dirty_ = true;
             return ReaderAction::None;
         }
+        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
+            if (note_comments_page_ + 1 < max_cpage) { ++note_comments_page_; dirty_ = true; }
+            return ReaderAction::None;
+        }
+        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
+            if (note_comments_page_ > 0) { --note_comments_page_; dirty_ = true; }
+            return ReaderAction::None;
+        }
         if (ev.type == EventType::Tap) {
             int cw = W - 96;
-            int ch = std::min(H - 200, 740);
+            int ch = !note_comments_.empty() ? std::min(H - 120, 960)
+                   : (is_thought ? std::min(H - 160, 860) : std::min(H - 200, 740));
             int cx = (W - cw) / 2;
             int cy = (H - ch) / 2;
             // Tap outside card closes it
@@ -1209,6 +1223,12 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 panel_ = PanelMode::None;
                 active_note_idx_ = -1;
                 dirty_ = true;
+                return ReaderAction::None;
+            }
+            // Comments pager strip just above bottom action bar
+            if (max_cpage > 1 && ev.y >= cy + ch - 156 && ev.y < cy + ch - 104) {
+                if (ev.x < cx + cw / 3 && note_comments_page_ > 0) { --note_comments_page_; dirty_ = true; }
+                else if (ev.x > cx + (cw * 2) / 3 && note_comments_page_ + 1 < max_cpage) { ++note_comments_page_; dirty_ = true; }
                 return ReaderAction::None;
             }
             // Bottom action buttons (within last 104px of card)
@@ -1857,9 +1877,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 }
             }
             if (hit_note >= 0) {
-                active_note_idx_ = hit_note;
-                panel_ = PanelMode::NoteDetail;
-                dirty_ = true;
+                open_note_detail(hit_note);
                 return ReaderAction::None;
             }
         }
@@ -2852,7 +2870,14 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
                     std::strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &tmb);
                     hdr += "  ·  " + std::string(dbuf);
                 }
-                font_.draw_text_clipped(canvas, 56, top + 36, W - 112, hdr, 24, 70);
+                if (!n.thought.empty() && (n.likes_count > 0 || n.comments_count > 0)) {
+                    std::string badge = "赞 " + std::to_string(n.likes_count) + " · 评 " + std::to_string(n.comments_count);
+                    int bw = font_.measure_width(badge, 24, true);
+                    font_.draw_text_clipped(canvas, 56, top + 36, std::max(120, W - 112 - bw - 20), hdr, 24, 70);
+                    font_.draw_text(canvas, W - 56 - bw, top + 36, badge, 24, 0, true);
+                } else {
+                    font_.draw_text_clipped(canvas, 56, top + 36, W - 112, hdr, 24, 70);
+                }
 
                 int y_cur = top + 76;
                 if (!n.mark_text.empty()) {
@@ -3546,6 +3571,8 @@ void ReaderView::jump_to_note(const BookNoteItem& note) {
         h.keyword = note.mark_text.substr(0, p);
     }
     jump_to_search_hit(h);
+    // Note already has its own underline/double-underline; don't leave the 24-byte probe prefix inverted!
+    bs_highlight_query_.clear();
 }
 
 bool ReaderView::export_notes_to_pdf() {
@@ -4048,13 +4075,40 @@ void ReaderView::draw_selection_handles(Canvas& canvas) const {
     draw_dot(ex, ey_bot + 14, 11);
 }
 
+void ReaderView::open_note_detail(int note_idx) {
+    if (note_idx < 0 || note_idx >= static_cast<int>(notes_.size())) return;
+    active_note_idx_ = note_idx;
+    note_comments_.clear();
+    note_comments_page_ = 0;
+    note_comments_err_.clear();
+    panel_ = PanelMode::NoteDetail;
+
+    auto& n = notes_[static_cast<size_t>(note_idx)];
+    if (!n.thought.empty() && !n.bookmark_id.empty()) {
+        int likes = n.likes_count;
+        int ccnt = n.comments_count;
+        std::string err;
+        if (api_.fetch_review_comments(n.bookmark_id, likes, ccnt, note_comments_, &err)) {
+            if (likes != n.likes_count || ccnt != n.comments_count) {
+                n.likes_count = likes;
+                n.comments_count = ccnt;
+                api_.save_book_notes(book_.book_id, notes_);
+            }
+        } else if (n.comments_count > 0) {
+            note_comments_err_ = err;
+        }
+    }
+    dirty_ = true;
+}
+
 void ReaderView::render_note_detail_panel(Canvas& canvas) {
     if (active_note_idx_ < 0 || active_note_idx_ >= static_cast<int>(notes_.size())) return;
     const auto& n = notes_[static_cast<size_t>(active_note_idx_)];
     const int W = canvas.width();
     const int H = canvas.height();
     int cw = W - 96;
-    int ch = std::min(H - 200, 740);
+    int ch = !note_comments_.empty() ? std::min(H - 120, 960)
+           : (!n.thought.empty() ? std::min(H - 160, 860) : std::min(H - 200, 740));
     int cx = (W - cw) / 2;
     int cy = (H - ch) / 2;
 
@@ -4111,17 +4165,71 @@ void ReaderView::render_note_detail_panel(Canvas& canvas) {
     int y = cy + 124;
     if (!n.mark_text.empty()) {
         int q_top = y - 28;
-        int y_after = draw_wrapped(cx + 52, y, cw - 88, n.mark_text, 28, 42, 60, false,
-                                   n.thought.empty() ? 8 : 4);
+        int q_max = n.thought.empty() ? 8 : (!note_comments_.empty() ? 3 : 4);
+        int y_after = draw_wrapped(cx + 52, y, cw - 88, n.mark_text, 28, 42, 60, false, q_max);
         canvas.fill_rect(cx + 32, q_top, 6, std::max(36, y_after - q_top - 10), 110);
-        y = y_after + 18;
+        y = y_after + 14;
     }
 
     if (!n.thought.empty()) {
-        canvas.draw_hline(cx + 32, y - 16, cw - 64, 210);
-        y += 22;
-        int avail_lines = std::max(4, (bar_y - 16 - y) / 48);
-        draw_wrapped(cx + 32, y, cw - 64, n.thought, 32, 48, 0, true, avail_lines);
+        canvas.draw_hline(cx + 32, y - 14, cw - 64, 210);
+        y += 20;
+        int th_max_lines = !note_comments_.empty()
+            ? std::max(3, std::min(5, (bar_y - 260 - y) / 46))
+            : std::max(4, (bar_y - 68 - y) / 48);
+        y = draw_wrapped(cx + 32, y, cw - 64, n.thought, 32, 46, 0, true, th_max_lines);
+
+        // Likes & comments summary bar (crisp pure black!)
+        y += 6;
+        std::string stats = "赞 " + std::to_string(n.likes_count) + "   ·   评论 " + std::to_string(n.comments_count);
+        bool has_interact = (n.likes_count > 0 || n.comments_count > 0);
+        font_.draw_text(canvas, cx + 32, y, stats, 28, 0, has_interact);
+        y += 20;
+
+        // Comments list (2 per page with pagination when > 2 comments)
+        if (!note_comments_.empty()) {
+            canvas.draw_hline(cx + 32, y, cw - 64, 160);
+            y += 34;
+            constexpr int kCommentsPerPage = 2;
+            int max_cpage = std::max(1, static_cast<int>((note_comments_.size() + kCommentsPerPage - 1) / kCommentsPerPage));
+            int cpage = std::clamp(note_comments_page_, 0, max_cpage - 1);
+            int content_bottom = (max_cpage > 1) ? (bar_y - 58) : (bar_y - 12);
+
+            size_t start = static_cast<size_t>(cpage * kCommentsPerPage);
+            size_t end = std::min(note_comments_.size(), start + kCommentsPerPage);
+            for (size_t i = start; i < end && y < content_bottom - 34; ++i) {
+                const auto& cm = note_comments_[i];
+                std::string meta = cm.author_name;
+                if (!cm.reply_to_name.empty()) meta += " 回复 " + cm.reply_to_name;
+                if (cm.create_time > 0) {
+                    std::time_t ct = static_cast<std::time_t>(cm.create_time);
+                    std::tm ctmb{};
+                    localtime_r(&ct, &ctmb);
+                    char cbuf[20];
+                    std::strftime(cbuf, sizeof(cbuf), "%m-%d %H:%M", &ctmb);
+                    meta += "  ·  " + std::string(cbuf);
+                }
+                font_.draw_text_clipped(canvas, cx + 32, y, cw - 64, meta, 24, 90, false);
+                y += 38;
+                int rem_lines = std::max(1, std::min(3, (content_bottom - y + 30) / 44));
+                y = draw_wrapped(cx + 32, y, cw - 64, cm.content, 30, 44, 0, false, rem_lines);
+                y += 12;
+            }
+
+            if (max_cpage > 1) {
+                int py = bar_y - 18;
+                std::string pinfo = std::to_string(cpage + 1) + " / " + std::to_string(max_cpage);
+                int pw = font_.measure_width(pinfo, 26);
+                font_.draw_text(canvas, cx + (cw - pw) / 2, py, pinfo, 26, 0);
+                if (cpage > 0) font_.draw_text(canvas, cx + 36, py, "‹ 上一页", 26, 0);
+                if (cpage + 1 < max_cpage) {
+                    int nw = font_.measure_width("下一页 ›", 26);
+                    font_.draw_text(canvas, cx + cw - 36 - nw, py, "下一页 ›", 26, 0);
+                }
+            }
+        } else if (n.comments_count > 0 && !note_comments_err_.empty()) {
+            font_.draw_text_clipped(canvas, cx + 32, y + 26, cw - 64, note_comments_err_, 25, 0);
+        }
     }
 
     // Bottom action bar
