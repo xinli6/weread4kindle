@@ -3,6 +3,7 @@
 
 #ifdef TARGET_KINDLE
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,7 @@ constexpr uint32_t WAVEFORM_MODE_AUTO = 257;
 constexpr uint32_t UPDATE_MODE_PARTIAL = 0;
 constexpr uint32_t UPDATE_MODE_FULL    = 1;
 constexpr int TEMP_USE_AMBIENT         = 0x1000;
+constexpr unsigned int EPDC_FLAG_ENABLE_INVERSION = 0x01;
 
 int read_int_file(const char* path) {
     std::ifstream ifs(path);
@@ -272,7 +274,24 @@ public:
             }
         };
 
+        // Write final gray_buf into /dev/fb0 ONCE (never mutating fb_mem_ mid-DMA -> zero tearing!).
         blit_to_fb(false);
+
+        // On full-screen FullFlash, send a hardware-inverted DU polarity-clear pass using
+        // EPDC_FLAG_ENABLE_INVERSION (reads the exact same fb_mem_!), wait for it to finish,
+        // then send the crisp GC16 full render.
+        if (mode == RefreshMode::FullFlash && r.w == width_ && r.h == height_) {
+            auto t0 = std::chrono::steady_clock::now();
+            uint32_t pre_marker = send_epdc_update(r, RefreshMode::FullFlash, WAVEFORM_MODE_DU,
+                                                   EPDC_FLAG_ENABLE_INVERSION);
+            if (pre_marker != 0) wait_marker(pre_marker);
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed_ms < 60) {
+                ::usleep(180000);
+            }
+        }
+
         send_epdc_update(r, mode);
     }
 
@@ -357,7 +376,8 @@ private:
         ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &marker);
     }
 
-    uint32_t send_epdc_update(const Rect& r, RefreshMode mode, uint32_t override_wf = 0) {
+    uint32_t send_epdc_update(const Rect& r, RefreshMode mode,
+                              uint32_t override_wf = 0, unsigned int flags = 0) {
         uint32_t wf = WAVEFORM_MODE_AUTO;
         uint32_t um = UPDATE_MODE_PARTIAL;
         switch (mode) {
@@ -377,7 +397,7 @@ private:
         if (override_wf != 0) wf = override_wf;
 
         uint32_t marker = ++marker_;
-        if (um == UPDATE_MODE_FULL) {
+        if (um == UPDATE_MODE_FULL && flags == 0) {
             last_full_marker_ = marker;
         }
 
@@ -389,7 +409,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = 0;
+            u.flags = flags;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_MTK, &u) == 0;
@@ -403,7 +423,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = 0;
+            u.flags = flags;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_ZELDA, &u) == 0;
@@ -417,7 +437,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = 0;
+            u.flags = flags;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_REX, &u) == 0;
@@ -433,7 +453,7 @@ private:
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = 0;
+            u.flags = flags;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_V1, &u) == 0;
         };
 
@@ -445,7 +465,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = 0;
+            u.flags = flags;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_STD, &u) == 0;
         };
 

@@ -232,8 +232,11 @@ bool ReaderView::load_chapter(int chapter_list_idx, bool jump_to_end, int target
                         log_info("ReaderView", "Skipped transparent spacer PNG: " + blk.image_url);
                         continue;
                     }
-                    if (blk.orig_w <= 0 || blk.orig_h <= 0) {
-                        probe_image_size(img_path, blk.orig_w, blk.orig_h);
+                    int iw = 0, ih = 0;
+                    if (probe_image_size(img_path, iw, ih) && iw > 0 && ih > 0) {
+                        blk.orig_w = iw;
+                        blk.orig_h = ih;
+                        blk.dims_probed = true;
                     }
                 }
             } else if (blk.kind == ContentBlock::Kind::Paragraph && !blk.text.empty()) {
@@ -2186,28 +2189,31 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     if (!error_msg_.empty()) {
         font_.draw_text_clipped(canvas, cfg_.margin_x, 220, W - cfg_.margin_x * 2, error_msg_, 30, 30);
     } else if (!pages_.empty()) {
-        // If any block image on this page was uncached during load_chapter() (so Paginator used
-        // the 520px fallback box), fetch & probe its exact dimensions now and tighten layout once.
+        // Probe exact ground-truth pixel dimensions for any block image on this page not yet probed
+        // (eliminates giant vertical gaps from missing or mismatched HTML data-ratio attributes).
         {
-            bool probed_any = false;
+            bool need_repaginate = false;
             const auto& cur_imgs = pages_[static_cast<size_t>(cur_page_)].images;
             for (const auto& img : cur_imgs) {
                 if (img.is_inline || img.url.empty() || img.url == "__book_cover__") continue;
                 for (auto& blk : cur_blocks_) {
-                    if (blk.kind == ContentBlock::Kind::Image && blk.image_url == img.url &&
-                        (blk.orig_w <= 0 || blk.orig_h <= 0)) {
+                    if (blk.kind == ContentBlock::Kind::Image && blk.image_url == img.url && !blk.dims_probed) {
                         std::string p;
                         int iw = 0, ih = 0;
                         if (api_.fetch_image(book_.book_id, img.url, p) && probe_image_size(p, iw, ih) &&
                             iw > 0 && ih > 0) {
+                            bool changed = (blk.orig_w <= 0 || blk.orig_h <= 0 ||
+                                            std::abs(blk.orig_w - iw) * 10 > iw ||
+                                            std::abs(blk.orig_h - ih) * 10 > ih);
                             blk.orig_w = iw;
                             blk.orig_h = ih;
-                            probed_any = true;
+                            blk.dims_probed = true;
+                            if (changed) need_repaginate = true;
                         }
                     }
                 }
             }
-            if (probed_any) {
+            if (need_repaginate) {
                 repaginate_current();
             }
         }
@@ -3822,8 +3828,8 @@ bool ReaderView::export_notes_to_pdf() {
     const int bot_y = H - std::max(76, cfg_.margin_bottom + 12);
     const int body_px = std::clamp(cfg_.font_size, 24, 56);
     const int body_lh = std::max(body_px + 8, static_cast<int>(body_px * cfg_.line_spacing));
-    const int thought_px = std::max(22, body_px - 4);
-    const int thought_lh = std::max(thought_px + 8, static_cast<int>(thought_px * cfg_.line_spacing));
+    const int thought_px = body_px;
+    const int thought_lh = body_lh;
     const int title_px = std::min(64, body_px + 12);
     const int content_w = std::max(200, W - mx * 2);
 
@@ -3896,8 +3902,8 @@ bool ReaderView::export_notes_to_pdf() {
         if (!n.thought.empty()) {
             items.push_back({ItemKind::Spacer, "", 0, 6, false});
             std::string th_str = "想法：" + n.thought;
-            for (const auto& tl : wrap_para(th_str, thought_px, content_w - 22, false)) {
-                items.push_back({ItemKind::ThoughtLine, tl, thought_px, thought_lh, false});
+            for (const auto& tl : wrap_para(th_str, thought_px, content_w - 22, true)) {
+                items.push_back({ItemKind::ThoughtLine, tl, thought_px, thought_lh, true});
             }
         }
         if (n.create_time > 0) {
@@ -3980,7 +3986,7 @@ bool ReaderView::export_notes_to_pdf() {
                     font_.draw_text(page_canvas, mx + 20, y + it.font_px, it.text, it.font_px, 0, false);
                     break;
                 case ItemKind::ThoughtLine:
-                    font_.draw_text(page_canvas, mx + 20, y + it.font_px, it.text, it.font_px, 45, false);
+                    font_.draw_text(page_canvas, mx + 20, y + it.font_px, it.text, it.font_px, 0, true);
                     break;
                 case ItemKind::Meta:
                     font_.draw_text(page_canvas, mx + 20, y + it.font_px, it.text, it.font_px, 120, false);

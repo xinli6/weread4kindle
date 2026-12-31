@@ -362,13 +362,14 @@ std::vector<ContentBlock> Paginator::html_to_blocks(const std::string& html, con
                             int h_px = !oh.empty() ? std::atoi(oh.c_str()) : 0;
                             std::string ratio_s = extract_attr(tag, "data-ratio");
                             float ratio = (!ratio_s.empty()) ? static_cast<float>(std::atof(ratio_s.c_str())) : 0.0f;
-                            if (h_px <= 0 && w_px > 0 && ratio > 0.05f) {
-                                h_px = static_cast<int>(std::round(w_px / ratio));
+                            if (h_px <= 0 && w_px > 0 && ratio > 0.02f) {
+                                // In WeRead EPUB & WeChat MP HTML, data-ratio is height / width (e.g. data-w="1786px" data-ratio="0.243" -> 434px)
+                                h_px = static_cast<int>(std::round(w_px * ratio));
                             }
                             if (is_inline_glyph_img(tag, w_px, h_px)) {
                                 float ar = 1.0f;
-                                if (ratio > 0.2f && ratio < 4.0f) ar = ratio;
-                                else if (w_px > 0 && h_px > 0) ar = static_cast<float>(w_px) / static_cast<float>(h_px);
+                                if (w_px > 0 && h_px > 0) ar = static_cast<float>(w_px) / static_cast<float>(h_px);
+                                else if (ratio > 0.2f && ratio < 4.0f) ar = 1.0f / ratio;
                                 ar = std::clamp(ar, 0.5f, 2.5f);
                                 cur.push_back(static_cast<char>(kInlineImgMarker));
                                 cur_inline_imgs.push_back({std::move(url), ar});

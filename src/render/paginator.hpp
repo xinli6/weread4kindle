@@ -17,6 +17,7 @@ struct ContentBlock {
     std::string image_url;
     int orig_w = 0;
     int orig_h = 0;
+    bool dims_probed = false;
     bool is_heading = false;
     std::vector<InlineImageRef> inline_images; // Indexed by '\x03' markers in text
 };
