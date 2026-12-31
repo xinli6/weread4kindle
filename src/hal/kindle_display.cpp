@@ -230,6 +230,12 @@ public:
     void present(const uint8_t* gray_buf, RefreshMode mode, const Rect* dirty) override {
         if (!fb_mem_ || !gray_buf) return;
 
+        // Wait for any previous full-flash update BEFORE touching fb_mem_ so EPDC never reads torn frames
+        if (last_full_marker_ != 0) {
+            wait_marker(last_full_marker_);
+            last_full_marker_ = 0;
+        }
+
         Rect r = dirty ? *dirty : Rect{0, 0, width_, height_};
         if (r.x < 0) { r.w += r.x; r.x = 0; }
         if (r.y < 0) { r.h += r.y; r.y = 0; }
@@ -237,33 +243,45 @@ public:
         if (r.y + r.h > height_) r.h = height_ - r.y;
         if (r.w <= 0 || r.h <= 0) return;
 
-        // Blit 8-bit grayscale canvas into /dev/fb0 (respecting current yoffset)
-        size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
-        for (int y = r.y; y < r.y + r.h; ++y) {
-            const uint8_t* src = gray_buf + static_cast<size_t>(y) * width_ + r.x;
-            uint8_t* dst = fb_mem_ + y_base + static_cast<size_t>(y) * stride_;
-            if (bpp_ == 8) {
-                uint8_t* d = dst + r.x;
-                if (inverted_) {
-                    for (int x = 0; x < r.w; ++x) d[x] = static_cast<uint8_t>(255 - src[x]);
-                } else {
-                    std::memcpy(d, src, static_cast<size_t>(r.w));
-                }
-            } else if (bpp_ == 32) {
-                uint32_t* d = reinterpret_cast<uint32_t*>(dst) + r.x;
-                for (int x = 0; x < r.w; ++x) {
-                    uint8_t g = inverted_ ? static_cast<uint8_t>(255 - src[x]) : src[x];
-                    d[x] = 0xFF000000u | (uint32_t(g) << 16) | (uint32_t(g) << 8) | g;
-                }
-            } else if (bpp_ == 16) {
-                uint16_t* d = reinterpret_cast<uint16_t*>(dst) + r.x;
-                for (int x = 0; x < r.w; ++x) {
-                    uint8_t g = inverted_ ? static_cast<uint8_t>(255 - src[x]) : src[x];
-                    d[x] = static_cast<uint16_t>(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
+        auto blit_to_fb = [&](bool invert_polarity) {
+            const bool eff_inv = inverted_ ^ invert_polarity;
+            size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
+            for (int y = r.y; y < r.y + r.h; ++y) {
+                const uint8_t* src = gray_buf + static_cast<size_t>(y) * width_ + r.x;
+                uint8_t* dst = fb_mem_ + y_base + static_cast<size_t>(y) * stride_;
+                if (bpp_ == 8) {
+                    uint8_t* d = dst + r.x;
+                    if (eff_inv) {
+                        for (int x = 0; x < r.w; ++x) d[x] = static_cast<uint8_t>(255 - src[x]);
+                    } else {
+                        std::memcpy(d, src, static_cast<size_t>(r.w));
+                    }
+                } else if (bpp_ == 32) {
+                    uint32_t* d = reinterpret_cast<uint32_t*>(dst) + r.x;
+                    for (int x = 0; x < r.w; ++x) {
+                        uint8_t g = eff_inv ? static_cast<uint8_t>(255 - src[x]) : src[x];
+                        d[x] = 0xFF000000u | (uint32_t(g) << 16) | (uint32_t(g) << 8) | g;
+                    }
+                } else if (bpp_ == 16) {
+                    uint16_t* d = reinterpret_cast<uint16_t*>(dst) + r.x;
+                    for (int x = 0; x < r.w; ++x) {
+                        uint8_t g = eff_inv ? static_cast<uint8_t>(255 - src[x]) : src[x];
+                        d[x] = static_cast<uint16_t>(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
+                    }
                 }
             }
+        };
+
+        // Hardware-universal deep clear on FullFlash: a quick ~90ms inverted DU polarity-flip pass
+        // neutralizes stuck ink capsules across all Kindle EPDCs (Voyage i.MX6SL + KT6/PW5/Scribe MTK),
+        // followed immediately by the crisp GC16 full render.
+        if (mode == RefreshMode::FullFlash && r.w == width_ && r.h == height_) {
+            blit_to_fb(true);
+            uint32_t pre_marker = send_epdc_update(r, RefreshMode::FastPartial, WAVEFORM_MODE_DU);
+            if (pre_marker != 0) wait_marker(pre_marker);
         }
 
+        blit_to_fb(false);
         send_epdc_update(r, mode);
     }
 
@@ -351,13 +369,7 @@ private:
         ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &marker);
     }
 
-    void send_epdc_update(const Rect& r, RefreshMode mode) {
-        // Wait for any previous full-flash update to finish so EPDC never drops/blanks the next frame
-        if (last_full_marker_ != 0) {
-            wait_marker(last_full_marker_);
-            last_full_marker_ = 0;
-        }
-
+    uint32_t send_epdc_update(const Rect& r, RefreshMode mode, uint32_t override_wf = 0) {
         uint32_t wf = WAVEFORM_MODE_AUTO;
         uint32_t um = UPDATE_MODE_PARTIAL;
         switch (mode) {
@@ -374,6 +386,7 @@ private:
                 um = UPDATE_MODE_FULL;
                 break;
         }
+        if (override_wf != 0) wf = override_wf;
 
         uint32_t marker = ++marker_;
         if (um == UPDATE_MODE_FULL) {
@@ -478,6 +491,7 @@ private:
         } else {
             try_std();
         }
+        return marker;
     }
 
     int fb_fd_ = -1;
