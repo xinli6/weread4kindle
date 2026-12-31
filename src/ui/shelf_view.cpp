@@ -1,6 +1,7 @@
 #include "ui/shelf_view.hpp"
 #include "render/image.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 
@@ -31,6 +32,48 @@ std::vector<std::string> wrap_two_lines(const std::string& text, FontEngine& fon
     }
     if (split == 0 || split >= text.size()) return {text};
     return {text.substr(0, split), text.substr(split)};
+}
+
+// Wrap UTF-8 text into up to max_lines lines within max_w, appending "…" if truncated
+std::vector<std::string> wrap_lines_ellipsis(const std::string& text, FontEngine& font,
+                                             int px, int max_w, int max_lines, bool bold = false) {
+    std::vector<std::string> lines;
+    if (text.empty() || max_lines <= 0 || max_w <= 0) return lines;
+    const int ell_w = font.measure_width("…", px, bold);
+    size_t pos = 0;
+    while (pos < text.size() && static_cast<int>(lines.size()) < max_lines) {
+        bool is_last = (static_cast<int>(lines.size()) == max_lines - 1);
+        size_t line_start = pos;
+        size_t last_fit_ell = pos;
+        int cur_w = 0;
+        bool overflow = false;
+        while (pos < text.size()) {
+            size_t prev = pos;
+            uint32_t cp = utf8_next(text, pos);
+            if (cp == 0) break;
+            if (cp == '\n' || cp == '\r') {
+                pos = prev + 1;
+                break;
+            }
+            int adv = font.get_glyph(cp, px, bold).advance_x;
+            if (cur_w + adv <= max_w - ell_w) {
+                last_fit_ell = pos;
+            }
+            if (cur_w + adv > max_w && prev > line_start) {
+                pos = prev;
+                overflow = true;
+                break;
+            }
+            cur_w += adv;
+        }
+        if (is_last && (overflow || pos < text.size())) {
+            size_t cut = (last_fit_ell > line_start) ? last_fit_ell : pos;
+            lines.push_back(text.substr(line_start, cut - line_start) + "…");
+            break;
+        }
+        lines.push_back(text.substr(line_start, pos - line_start));
+    }
+    return lines;
 }
 } // namespace
 
@@ -115,6 +158,7 @@ void ShelfView::bump_book_to_top(const std::string& book_id) {
 void ShelfView::clear_state() {
     books_.clear();
     cover_cache_.clear();
+    mp_title_cache_.clear();
     page_ = 0;
     status_msg_.clear();
     dirty_ = true;
@@ -122,11 +166,128 @@ void ShelfView::clear_state() {
 
 void ShelfView::reload(bool prefer_cache) {
     status_msg_.clear();
+    if (!prefer_cache) mp_title_cache_.clear();
     std::string err;
     if (!api_.fetch_bookshelf(books_, &err, prefer_cache)) {
         status_msg_ = err;
     }
     dirty_ = true;
+}
+
+void ShelfView::draw_mp_cover(Canvas& canvas, const BookItem& b, int cx, int cy, int cover_w, int cover_h) {
+    // Official WeRead WeChat Official Account (公众号) card style adapted for crisp E-Ink:
+    // - White top band + gentle concave-upward parabolic arc into a medium-dark shaded card body
+    // - Circular account avatar centered across the arc
+    // - Bold white latest article title (up to 3 lines with ellipsis)
+    // - Small white account name centered at bottom
+    const int y_edge = cover_h * 16 / 100;
+    const int y_mid  = cover_h * 22 / 100;
+    const uint8_t kBodyGray = 96; // High-contrast medium-dark E-Ink gray for crisp white bold text
+
+    canvas.fill_rect(cx, cy, cover_w, cover_h, 255);
+    const float half_w = std::max(1.0f, cover_w * 0.5f);
+    for (int dx = 0; dx < cover_w; ++dx) {
+        float t = (static_cast<float>(dx) - half_w) / half_w;
+        float arc_yf = static_cast<float>(y_mid) - static_cast<float>(y_mid - y_edge) * (t * t);
+        int arc_y = static_cast<int>(arc_yf);
+        if (arc_y < 0) arc_y = 0;
+        if (arc_y < cover_h) {
+            // Subtle 1px anti-aliased transition pixel on the curve
+            float frac = arc_yf - static_cast<float>(arc_y);
+            uint8_t aa = static_cast<uint8_t>(kBodyGray + (255 - kBodyGray) * frac);
+            canvas.set_pixel(cx + dx, cy + arc_y, aa);
+            if (arc_y + 1 < cover_h) {
+                canvas.draw_vline(cx + dx, cy + arc_y + 1, cover_h - (arc_y + 1), kBodyGray);
+            }
+        }
+    }
+
+    // Centered circular avatar spanning the arc boundary
+    const int diam = std::max(56, cover_w * 34 / 100);
+    const int r = diam / 2;
+    const int acx = cx + cover_w / 2;
+    const int acy = cy + y_mid;
+    const int ax0 = acx - r;
+    const int ay0 = acy - r;
+
+    // Fetch & cache square avatar at diam x diam
+    std::string av_key = b.book_id + "@mp" + std::to_string(diam);
+    const GrayImage* av_img = nullptr;
+    auto cit = cover_cache_.find(av_key);
+    if (cit != cover_cache_.end() && cit->second.width == diam && cit->second.height == diam) {
+        av_img = &cit->second;
+    } else if (!b.cover_url.empty()) {
+        std::string cover_path;
+        GrayImage gi;
+        if (api_.fetch_cover(b.book_id, b.cover_url, cover_path) &&
+            load_eink_image(cover_path, diam, diam, gi, ImageFitMode::Cover)) {
+            if (cover_cache_.size() >= 48) cover_cache_.clear();
+            auto [it, _] = cover_cache_.emplace(av_key, std::move(gi));
+            av_img = &it->second;
+        }
+    }
+
+    const int r2 = r * r;
+    const int r_outer2 = (r + 1) * (r + 1);
+    const int r_inner2 = (r - 1) * (r - 1);
+    for (int py = -1; py <= diam; ++py) {
+        int dy = py - r;
+        for (int px = -1; px <= diam; ++px) {
+            int dx = px - r;
+            int d2 = dx * dx + dy * dy;
+            if (d2 > r_outer2) continue;
+            if (d2 > r_inner2) {
+                // Crisp subtle ring so even white-background logos stand out cleanly on the white top band
+                canvas.set_pixel(ax0 + px, ay0 + py, (d2 <= r2) ? 230 : 205);
+            } else if (av_img && px >= 0 && px < av_img->width && py >= 0 && py < av_img->height) {
+                canvas.set_pixel(ax0 + px, ay0 + py,
+                                 av_img->pixels[static_cast<size_t>(py * av_img->width + px)]);
+            } else {
+                canvas.set_pixel(ax0 + px, ay0 + py, 250);
+            }
+        }
+    }
+    if (!av_img && !b.title.empty()) {
+        size_t p = 0;
+        utf8_next(b.title, p);
+        std::string first_ch = b.title.substr(0, p);
+        int fw = font_.measure_width(first_ch, std::max(24, diam / 2), true);
+        font_.draw_text(canvas, acx - fw / 2, acy + std::max(24, diam / 2) / 3,
+                        first_ch, std::max(24, diam / 2), 60, true);
+    }
+
+    // Latest article title (cached per book_id; auto-refreshes when book.version updates)
+    std::string latest_title;
+    auto mit = mp_title_cache_.find(b.book_id);
+    if (mit != mp_title_cache_.end()) {
+        latest_title = mit->second;
+    } else {
+        latest_title = api_.fetch_mp_latest_title(b.book_id, b.version);
+        mp_title_cache_[b.book_id] = latest_title;
+    }
+    if (latest_title.empty()) latest_title = b.title;
+
+    const int pad_x = std::max(16, cover_w * 10 / 100);
+    const int text_max_w = std::max(40, cover_w - pad_x * 2);
+    const int title_px = std::clamp(cover_w / 10, 20, 28);
+    const int line_h = title_px * 135 / 100;
+    auto lines = wrap_lines_ellipsis(latest_title, font_, title_px, text_max_w, 3, true);
+
+    const int content_top = acy + r + 14;
+    const int footer_y = cy + cover_h - std::max(14, cover_h / 18);
+    const int content_bot = footer_y - std::max(26, cover_h / 11);
+    const int total_th = static_cast<int>(lines.size()) * line_h;
+    int start_y = content_top + std::max(0, (content_bot - content_top - total_th) / 2) + title_px;
+
+    for (size_t li = 0; li < lines.size(); ++li) {
+        font_.draw_text_clipped(canvas, cx + pad_x, start_y + static_cast<int>(li) * line_h,
+                                text_max_w, lines[li], title_px, 255, true);
+    }
+
+    // Small white official account name centered at bottom of card
+    const int name_px = std::clamp(cover_w / 15, 16, 20);
+    int nw = std::min(text_max_w, font_.measure_width(b.title, name_px));
+    font_.draw_text_clipped(canvas, cx + (cover_w - nw) / 2, footer_y, text_max_w, b.title, name_px, 245);
 }
 
 int ShelfView::total_pages() const {
@@ -359,28 +520,32 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
 
     // Cover (left) + metadata (right) — cache decoded HD cover in memory so progress redraws are instant!
     const int cov_x = 56, cov_y = 148, cov_w = 224, cov_h = 314;
-    bool drew_cov = false;
-    if (detail_cover_book_id_ == detail_info_.book.book_id &&
-        detail_cover_cache_.width == cov_w && detail_cover_cache_.height == cov_h) {
-        canvas.blit_gray(cov_x, cov_y, detail_cover_cache_.width, detail_cover_cache_.height,
-                         detail_cover_cache_.pixels.data());
-        drew_cov = true;
-    } else if (!detail_info_.book.cover_url.empty()) {
-        std::string cov_path = api_.cached_cover_path(detail_info_.book.book_id, true);
-        if (cov_path.empty()) {
-            api_.fetch_cover(detail_info_.book.book_id, detail_info_.book.cover_url, cov_path, true);
-        }
-        GrayImage gi;
-        if (!cov_path.empty() && load_eink_image(cov_path, cov_w, cov_h, gi, ImageFitMode::Cover)) {
-            canvas.blit_gray(cov_x, cov_y, gi.width, gi.height, gi.pixels.data());
-            detail_cover_cache_ = std::move(gi);
-            detail_cover_book_id_ = detail_info_.book.book_id;
+    if (detail_info_.book.book_id.rfind("MP_", 0) == 0) {
+        draw_mp_cover(canvas, detail_info_.book, cov_x, cov_y, cov_w, cov_h);
+    } else {
+        bool drew_cov = false;
+        if (detail_cover_book_id_ == detail_info_.book.book_id &&
+            detail_cover_cache_.width == cov_w && detail_cover_cache_.height == cov_h) {
+            canvas.blit_gray(cov_x, cov_y, detail_cover_cache_.width, detail_cover_cache_.height,
+                             detail_cover_cache_.pixels.data());
             drew_cov = true;
+        } else if (!detail_info_.book.cover_url.empty()) {
+            std::string cov_path = api_.cached_cover_path(detail_info_.book.book_id, true);
+            if (cov_path.empty()) {
+                api_.fetch_cover(detail_info_.book.book_id, detail_info_.book.cover_url, cov_path, true);
+            }
+            GrayImage gi;
+            if (!cov_path.empty() && load_eink_image(cov_path, cov_w, cov_h, gi, ImageFitMode::Cover)) {
+                canvas.blit_gray(cov_x, cov_y, gi.width, gi.height, gi.pixels.data());
+                detail_cover_cache_ = std::move(gi);
+                detail_cover_book_id_ = detail_info_.book.book_id;
+                drew_cov = true;
+            }
         }
-    }
-    if (!drew_cov) {
-        canvas.fill_rect(cov_x, cov_y, cov_w, cov_h, 236);
-        font_.draw_text_clipped(canvas, cov_x + 18, cov_y + 166, cov_w - 36, detail_info_.book.title, 28, 50);
+        if (!drew_cov) {
+            canvas.fill_rect(cov_x, cov_y, cov_w, cov_h, 236);
+            font_.draw_text_clipped(canvas, cov_x + 18, cov_y + 166, cov_w - 36, detail_info_.book.title, 28, 50);
+        }
     }
     canvas.stroke_rect(cov_x, cov_y, cov_w, cov_h, 2, 40);
 
@@ -618,29 +783,34 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
             canvas.fill_rect(cx + 5, cy + 5, cover_w, cover_h, 210);
             canvas.fill_rect(cx, cy, cover_w, cover_h, 248);
 
-            // Load and draw full-bleed 16-level dithered E-Ink cover (in-memory cached for instant redraws)
-            bool drew_cover = false;
-            auto cit = cover_cache_.find(b.book_id);
-            if (cit != cover_cache_.end() && cit->second.width == cover_w && cit->second.height == cover_h) {
-                canvas.blit_gray(cx, cy, cit->second.width, cit->second.height, cit->second.pixels.data());
-                drew_cover = true;
+            const bool is_mp = (b.book_id.rfind("MP_", 0) == 0);
+            if (is_mp) {
+                draw_mp_cover(canvas, b, cx, cy, cover_w, cover_h);
             } else {
-                std::string cover_path;
-                GrayImage gi;
-                if (api_.fetch_cover(b.book_id, b.cover_url, cover_path) &&
-                    load_eink_image(cover_path, cover_w, cover_h, gi, ImageFitMode::Cover)) {
-                    canvas.blit_gray(cx, cy, gi.width, gi.height, gi.pixels.data());
-                    if (cover_cache_.size() >= 36) cover_cache_.clear();
-                    cover_cache_[b.book_id] = std::move(gi);
+                // Load and draw full-bleed 16-level dithered E-Ink cover (in-memory cached for instant redraws)
+                bool drew_cover = false;
+                auto cit = cover_cache_.find(b.book_id);
+                if (cit != cover_cache_.end() && cit->second.width == cover_w && cit->second.height == cover_h) {
+                    canvas.blit_gray(cx, cy, cit->second.width, cit->second.height, cit->second.pixels.data());
                     drew_cover = true;
+                } else {
+                    std::string cover_path;
+                    GrayImage gi;
+                    if (api_.fetch_cover(b.book_id, b.cover_url, cover_path) &&
+                        load_eink_image(cover_path, cover_w, cover_h, gi, ImageFitMode::Cover)) {
+                        canvas.blit_gray(cx, cy, gi.width, gi.height, gi.pixels.data());
+                        if (cover_cache_.size() >= 36) cover_cache_.clear();
+                        cover_cache_[b.book_id] = std::move(gi);
+                        drew_cover = true;
+                    }
                 }
-            }
 
-            if (!drew_cover) {
-                // Elegant minimalist fallback cover with book title
-                canvas.draw_vline(cx + 16, cy + 2, cover_h - 4, 170);
-                font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 - 14, cover_w - 42, b.title, 26, 20);
-                font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 + 26, cover_w - 42, b.author, 20, 100);
+                if (!drew_cover) {
+                    // Elegant minimalist fallback cover with book title
+                    canvas.draw_vline(cx + 16, cy + 2, cover_h - 4, 170);
+                    font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 - 14, cover_w - 42, b.title, 26, 20);
+                    font_.draw_text_clipped(canvas, cx + 28, cy + cover_h / 2 + 26, cover_w - 42, b.author, 20, 100);
+                }
             }
 
             // Crisp cover frame border
@@ -687,7 +857,7 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
                 font_.draw_text_clipped(canvas, tx, title_y + static_cast<int>(li) * 36, cell_w, tlines[li], 30, 0);
             }
 
-            if (!b.author.empty()) {
+            if (!b.author.empty() && !is_mp) {
                 int ay = title_y + static_cast<int>(tlines.size()) * 36;
                 int aw = font_.measure_width(b.author, 22);
                 int ax = (aw < cell_w) ? (cell_x + (cell_w - aw) / 2) : cell_x;

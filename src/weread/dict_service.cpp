@@ -783,18 +783,130 @@ DictService::~DictService() {
     cancel_background_download();
 }
 
+std::vector<std::string> DictService::load_dict_order() const {
+    std::vector<std::string> order;
+    std::ifstream ifs(cfg_.data_dir + "/dict_order.json");
+    if (!ifs.is_open()) return order;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    Json j;
+    if (!Json::parse(ss.str(), j) || !j.is_array()) return order;
+    for (const auto& it : j.as_array()) {
+        std::string s = it.as_string();
+        if (!s.empty()) order.push_back(std::move(s));
+    }
+    return order;
+}
+
+void DictService::save_dict_order(const std::vector<std::string>& order) const {
+    Json arr = Json::array();
+    for (const auto& s : order) arr.push_back(s);
+    std::ofstream ofs(cfg_.data_dir + "/dict_order.json");
+    if (ofs.is_open()) ofs << arr.dump();
+}
+
 void DictService::reload_local_dicts() {
     std::vector<StarDictInfo> fresh;
     // Priority 1: app's own dictionary folder (works without KOReader!)
     scan_dir(cfg_.data_dir + "/dict", 0, fresh);
     // Priority 2: automatically share KOReader's dictionaries if installed on the same Kindle
     scan_dir("/mnt/us/koreader/data/dict", 0, fresh);
+
+    // Apply user-saved priority order (dict_order.json) if present
+    auto order = load_dict_order();
+    if (!order.empty() && fresh.size() > 1) {
+        auto rank_of = [&](const std::string& id) -> size_t {
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i] == id) return i;
+            }
+            return order.size();
+        };
+        std::stable_sort(fresh.begin(), fresh.end(), [&](const StarDictInfo& a, const StarDictInfo& b) {
+            return rank_of(a.idx_path) < rank_of(b.idx_path);
+        });
+    }
     {
         std::lock_guard<std::mutex> lk(dicts_mu_);
         dicts_ = std::move(fresh);
         scanned_ = true;
     }
     log_info("DictService", "Loaded " + std::to_string(local_dict_count()) + " local StarDict dictionaries");
+}
+
+std::vector<LocalDictItem> DictService::list_local_dicts() const {
+    std::lock_guard<std::mutex> lk(dicts_mu_);
+    std::vector<LocalDictItem> res;
+    res.reserve(dicts_.size());
+    std::string app_dict_prefix = cfg_.data_dir + "/dict/";
+    for (const auto& d : dicts_) {
+        LocalDictItem it;
+        it.id = d.idx_path;
+        it.name = d.bookname;
+        it.total_bytes = d.idx_file_size + d.dict_file_size;
+        it.deletable = (d.idx_path.rfind(app_dict_prefix, 0) == 0);
+        it.is_koreader = (d.idx_path.rfind("/mnt/us/koreader/", 0) == 0);
+        res.push_back(std::move(it));
+    }
+    return res;
+}
+
+bool DictService::move_local_dict(const std::string& dict_id, int delta) {
+    if (dict_id.empty() || delta == 0) return false;
+    std::vector<std::string> new_order;
+    {
+        std::lock_guard<std::mutex> lk(dicts_mu_);
+        int idx = -1;
+        for (int i = 0; i < static_cast<int>(dicts_.size()); ++i) {
+            if (dicts_[static_cast<size_t>(i)].idx_path == dict_id) {
+                idx = i;
+                break;
+            }
+        }
+        int target = idx + delta;
+        if (idx < 0 || target < 0 || target >= static_cast<int>(dicts_.size())) return false;
+        std::swap(dicts_[static_cast<size_t>(idx)], dicts_[static_cast<size_t>(target)]);
+        new_order.reserve(dicts_.size());
+        for (const auto& d : dicts_) new_order.push_back(d.idx_path);
+    }
+    save_dict_order(new_order);
+    return true;
+}
+
+bool DictService::remove_local_dict(const std::string& dict_id) {
+    std::string app_dict_root = cfg_.data_dir + "/dict";
+    std::string app_dict_prefix = app_dict_root + "/";
+    if (dict_id.rfind(app_dict_prefix, 0) != 0 ||
+        dict_id.find("..") != std::string::npos ||
+        dict_id.size() <= 4 ||
+        dict_id.compare(dict_id.size() - 4, 4, ".idx") != 0) {
+        return false;
+    }
+
+    std::string base = dict_id.substr(0, dict_id.size() - 4);
+    const char* exts[] = {".ifo", ".idx", ".dict", ".dict.dz", ".syn", ".syn.dz", ".idx.oft", ".oft"};
+    bool removed_any = false;
+    for (const char* ext : exts) {
+        if (std::remove((base + ext).c_str()) == 0) removed_any = true;
+    }
+
+    // Clean up empty parent subdirectories under <data_dir>/dict/ (never removes non-empty sibling folders)
+    size_t slash = dict_id.rfind('/');
+    while (slash != std::string::npos) {
+        std::string parent = dict_id.substr(0, slash);
+        if (parent.size() <= app_dict_root.size() || parent.rfind(app_dict_prefix, 0) != 0) break;
+        if (::rmdir(parent.c_str()) != 0) break;
+        slash = parent.rfind('/');
+    }
+
+    // Prune removed dict from saved order
+    auto order = load_dict_order();
+    if (!order.empty()) {
+        order.erase(std::remove(order.begin(), order.end(), dict_id), order.end());
+        save_dict_order(order);
+    }
+
+    reload_local_dicts();
+    return removed_any;
 }
 
 void DictService::scan_dir(const std::string& dir_path, int depth, std::vector<StarDictInfo>& out) {

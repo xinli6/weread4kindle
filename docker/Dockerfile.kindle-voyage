@@ -102,6 +102,7 @@ RUN mkdir -p build && cd build && \
     /src/src/core/json.cpp \
     /src/src/render/canvas.cpp \
     /src/src/render/image.cpp \
+    /src/src/render/pdf_writer.cpp \
     /src/src/render/qrcode.cpp \
     /src/src/render/font_engine.cpp \
     /src/src/render/paginator.cpp \

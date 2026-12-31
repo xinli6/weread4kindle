@@ -14,6 +14,7 @@ set(CORE_SOURCES
     src/core/json.cpp
     src/render/canvas.cpp
     src/render/image.cpp
+    src/render/pdf_writer.cpp
     src/render/qrcode.cpp
     src/render/font_engine.cpp
     src/render/paginator.cpp

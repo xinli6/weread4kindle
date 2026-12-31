@@ -40,12 +40,14 @@ private:
     int total_pages() const;
     void open_book_detail(const BookItem& book);
     void render_book_detail(Canvas& canvas, Display& display, bool full_refresh);
+    void draw_mp_cover(Canvas& canvas, const BookItem& b, int cx, int cy, int cover_w, int cover_h);
 
     WeReadApi& api_;
     DownloadManager& download_mgr_;
     FontEngine& font_;
     std::vector<BookItem> books_;
     std::map<std::string, GrayImage> cover_cache_;
+    std::map<std::string, std::string> mp_title_cache_;
     int page_ = 0;
     int view_w_ = 1072;
     int view_h_ = 1448;

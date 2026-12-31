@@ -387,6 +387,23 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
         cache["mp_articles"] = std::move(arr);
         std::ofstream ofs(meta_file);
         if (ofs.is_open()) ofs << cache.dump();
+        // Keep mp_cover.json in sync with the latest article title for the bookshelf cover
+        {
+            std::string cover_meta = cfg_.cache_dir() + "/" + book_id + "/mp_cover.json";
+            int64_t prev_ver = 0;
+            std::ifstream cifs(cover_meta);
+            if (cifs.is_open()) {
+                std::ostringstream css;
+                css << cifs.rdbuf();
+                Json cj;
+                if (Json::parse(css.str(), cj) && cj.is_object()) prev_ver = cj["version"].as_int64(0);
+            }
+            Json cj = Json::object();
+            cj["version"] = prev_ver;
+            cj["title"] = out[0].title;
+            std::ofstream cofs(cover_meta);
+            if (cofs.is_open()) cofs << cj.dump();
+        }
         log_info("WeReadApi", "Fetched " + std::to_string(out.size()) + " MP articles for " + book_id);
         return true;
     }
@@ -422,6 +439,129 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
         else *err = "公众号文章列表加载失败(" + (last_diag.empty() ? "empty" : last_diag) + ")";
     }
     return false;
+}
+
+std::string WeReadApi::fetch_mp_latest_title(const std::string& book_id, int64_t book_version) {
+    if (book_id.empty()) return "";
+    std::string dir = cfg_.cache_dir() + "/" + book_id;
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string cover_meta = dir + "/mp_cover.json";
+
+    // 1. Fast path: local cache hit when version matches (or no version provided)
+    std::string cached_title;
+    int64_t cached_ver = 0;
+    {
+        std::ifstream ifs(cover_meta);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            Json cj;
+            if (Json::parse(ss.str(), cj) && cj.is_object()) {
+                cached_title = cj["title"].as_string();
+                cached_ver = cj["version"].as_int64(0);
+            }
+        }
+    }
+    if (!cached_title.empty() && (book_version <= 0 || cached_ver == book_version)) {
+        return cached_title;
+    }
+
+    // Helper to extract the first article title from /web/mp/cover or /web/mp/articles JSON
+    auto extract_title = [](const Json& j) -> std::string {
+        auto from_item = [](const Json& item) -> std::string {
+            if (!item.is_object()) return "";
+            const Json& rev = item["review"].is_object() ? item["review"] : item;
+            const Json& mp = rev["mpInfo"].is_object() ? rev["mpInfo"] : item["mpInfo"];
+            std::string t = mp.is_object() ? mp["title"].as_string() : "";
+            if (t.empty()) t = rev["title"].as_string();
+            if (t.empty()) t = item["title"].as_string();
+            return t;
+        };
+        auto from_entry = [&](const Json& entry) -> std::string {
+            if (!entry.is_object()) return "";
+            if (entry["subReviews"].is_array()) {
+                for (const auto& sub : entry["subReviews"].as_array()) {
+                    std::string t = from_item(sub);
+                    if (!t.empty()) return t;
+                }
+            }
+            return from_item(entry);
+        };
+        if (j["reviews"].is_array()) {
+            for (const auto& it : j["reviews"].as_array()) {
+                std::string t = from_entry(it);
+                if (!t.empty()) return t;
+            }
+        }
+        if (j["data"].is_object()) {
+            if (j["data"]["reviews"].is_array()) {
+                for (const auto& it : j["data"]["reviews"].as_array()) {
+                    std::string t = from_entry(it);
+                    if (!t.empty()) return t;
+                }
+            }
+            std::string t = from_entry(j["data"]);
+            if (!t.empty()) return t;
+        }
+        if (j["articles"].is_array()) {
+            for (const auto& it : j["articles"].as_array()) {
+                std::string t = from_entry(it);
+                if (!t.empty()) return t;
+            }
+        }
+        return from_entry(j);
+    };
+
+    std::string enc_id = weread_percent_encode(book_id);
+    std::string mp_referer = "https://weread.qq.com/web/mp/reader/" + weread_hash_id(book_id);
+    std::map<std::string, std::string> mp_hdrs = {{"Referer", mp_referer}};
+
+    auto fetch_endpoint = [&](const std::string& url) -> std::string {
+        auto r = http_.get(url, mp_hdrs);
+        Json j;
+        if (r.ok() && Json::parse(r.body, j) && j.is_object()) {
+            int ec = j["errCode"].as_int(0);
+            if (ec == 0) ec = j["errcode"].as_int(0);
+            if (ec == -2012 && try_renew_session()) {
+                r = http_.get(url, mp_hdrs);
+                if (!r.ok() || !Json::parse(r.body, j) || !j.is_object()) return "";
+                ec = j["errCode"].as_int(0);
+                if (ec == 0) ec = j["errcode"].as_int(0);
+            }
+            if (ec == 0) return extract_title(j);
+        }
+        return "";
+    };
+
+    // 2. Primary: lightweight /web/mp/cover endpoint; fallback to first page of /web/mp/articles
+    std::string title = fetch_endpoint("https://weread.qq.com/web/mp/cover?bookId=" + enc_id);
+    if (title.empty()) {
+        title = fetch_endpoint("https://weread.qq.com/web/mp/articles?bookId=" + enc_id + "&offset=0");
+    }
+
+    if (!title.empty()) {
+        Json cj = Json::object();
+        cj["version"] = book_version;
+        cj["title"] = title;
+        std::ofstream ofs(cover_meta);
+        if (ofs.is_open()) ofs << cj.dump();
+        return title;
+    }
+
+    // 3. Offline fallback: stale mp_cover.json or cached chapters.json mp_articles[0]
+    if (!cached_title.empty()) return cached_title;
+    std::ifstream ifs(chapters_meta_path(book_id));
+    if (ifs.is_open()) {
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        Json j;
+        if (Json::parse(ss.str(), j) && j.is_object() &&
+            j["mp_articles"].is_array() && !j["mp_articles"].as_array().empty()) {
+            return j["mp_articles"].as_array()[0]["title"].as_string();
+        }
+    }
+    return "";
 }
 
 namespace {

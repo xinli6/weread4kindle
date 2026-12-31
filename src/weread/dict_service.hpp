@@ -27,6 +27,14 @@ struct DictCatalogItem {
     bool installed = false;
 };
 
+struct LocalDictItem {
+    std::string id;        // Stable unique path key (idx_path)
+    std::string name;      // Display bookname
+    int64_t total_bytes = 0;
+    bool deletable = false;   // true when located under <data_dir>/dict/
+    bool is_koreader = false; // true when shared from /mnt/us/koreader/data/dict/
+};
+
 struct DictDownloadProgress {
     bool active = false;
     std::string dict_id;
@@ -49,6 +57,11 @@ public:
 
     int local_dict_count() const;
     std::vector<std::string> local_dict_names() const;
+    std::vector<LocalDictItem> list_local_dicts() const;
+    // Move a local dictionary up (delta = -1) or down (delta = +1) in lookup priority & persist order.
+    bool move_local_dict(const std::string& dict_id, int delta);
+    // Delete any local dictionary stored inside <data_dir>/dict/ (online-downloaded, Wi-Fi uploaded, or manual).
+    bool remove_local_dict(const std::string& dict_id);
 
     // Built-in free open-source StarDict catalog with live install status.
     std::vector<DictCatalogItem> list_catalog() const;
@@ -104,6 +117,8 @@ private:
 
     void scan_dir(const std::string& dir_path, int depth, std::vector<StarDictInfo>& out);
     bool load_ifo(const std::string& ifo_path, std::vector<StarDictInfo>& out);
+    std::vector<std::string> load_dict_order() const;
+    void save_dict_order(const std::vector<std::string>& order) const;
     bool query_stardict(const StarDictInfo& d, const std::string& word, std::string& out_def) const;
     bool read_dict_slice(const StarDictInfo& d, uint64_t offset, uint32_t length, std::string& out_raw) const;
     bool lookup_moedict(const std::string& query, std::vector<DictEntryResult>& out);

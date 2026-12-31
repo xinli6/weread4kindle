@@ -3,6 +3,7 @@
 #include "render/canvas.hpp"
 #include "render/font_engine.hpp"
 #include "render/paginator.hpp"
+#include "render/pdf_writer.hpp"
 #include "render/qrcode.hpp"
 #include "ui/pinyin_engine.hpp"
 #include "weread/crypto.hpp"
@@ -301,6 +302,42 @@ int main() {
             }
         }
         EXPECT(hit_moedict);
+
+        // 10. Local dictionary priority ordering (dict_order.json) & deletion
+        auto locals_before = dict.list_local_dicts();
+        EXPECT(locals_before.size() >= 2);
+        std::string first_id = locals_before[0].id;
+        std::string second_id = locals_before[1].id;
+        EXPECT(dict.move_local_dict(second_id, -1));
+        dict.reload_local_dicts();
+        auto locals_after_move = dict.list_local_dicts();
+        EXPECT(locals_after_move.size() >= 2);
+        EXPECT(locals_after_move[0].id == second_id);
+        EXPECT(locals_after_move[1].id == first_id);
+
+        EXPECT(dict.remove_local_dict(second_id));
+        auto locals_after_del = dict.list_local_dicts();
+        EXPECT(locals_after_del.size() == locals_before.size() - 1);
+    }
+
+    // 11. Streaming FlateDecode PDF writer
+    {
+        std::string pdf_path = "/tmp/weread4kindle_test_notes.pdf";
+        wr::PdfWriter pdf;
+        EXPECT(pdf.begin(pdf_path, 300));
+        wr::Canvas pg1(200, 300);
+        pg1.clear(255);
+        pg1.fill_rect(20, 20, 160, 40, 0);
+        EXPECT(pdf.add_page(pg1));
+        EXPECT(pdf.add_page(pg1));
+        EXPECT(pdf.finish());
+        EXPECT(pdf.page_count() == 2);
+
+        std::ifstream ifs(pdf_path, std::ios::binary);
+        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        EXPECT(raw.rfind("%PDF-1.4", 0) == 0);
+        EXPECT(raw.find("/Count 2") != std::string::npos);
+        EXPECT(raw.find("%%EOF") != std::string::npos);
     }
 
     std::cout << "ALL UNIT TESTS PASSED!\n";
