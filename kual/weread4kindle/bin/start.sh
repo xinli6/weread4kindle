@@ -6,7 +6,7 @@ APP_BIN="${SCRIPT_DIR}/weread4kindle"
 DATA_DIR="/mnt/us/weread4kindle"
 LOG_FILE="${DATA_DIR}/weread4kindle.log"
 
-mkdir -p "${DATA_DIR}/cache" "${DATA_DIR}/bg"
+mkdir -p "${DATA_DIR}/cache"
 
 # Use bundled up-to-date Mozilla CA certificates (Kindle 5.13.x built-in certs are outdated)
 BUNDLED_CA="${SCRIPT_DIR}/../data/cacert.pem"

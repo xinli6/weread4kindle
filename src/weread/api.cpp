@@ -2867,25 +2867,6 @@ bool WeReadApi::install_app_update(const UpdateInfo& info,
         std::rename(new_sh.c_str(), dst_sh.c_str());
     }
 
-    // Also extract bundled E-Ink reading background images into ../data/bg/ if present in ZIP
-    {
-        std::string data_dir = bin_dir + "/../data";
-        std::string bg_dir = data_dir + "/bg";
-        ::mkdir(data_dir.c_str(), 0755);
-        ::mkdir(bg_dir.c_str(), 0755);
-        for (const char* bg_fn : {"01_xuanzhi.jpg", "02_shanshui.jpg", "03_bamboo.jpg", "04_plum.jpg"}) {
-            std::string suffix = std::string("/data/bg/") + bg_fn;
-            std::string dst_bg = bg_dir + "/" + bg_fn;
-            extract_zip_entry(
-                zip_tmp,
-                [&](const std::string& fn) {
-                    return fn.size() >= suffix.size() &&
-                           fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) == 0;
-                },
-                dst_bg, nullptr);
-        }
-    }
-
     std::remove(zip_tmp.c_str());
     log_info("WeReadApi", "OTA update installed successfully: " + info.tag_name);
     return true;

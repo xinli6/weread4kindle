@@ -4,7 +4,6 @@
 #include "render/qrcode.hpp"
 #include "render/image.hpp"
 #include "render/pdf_writer.hpp"
-#include "render/builtin_bg_assets.inc"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -928,11 +927,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 3. Half-screen "Aa" Typography Panel (anchored at H - 620) ----
+    // ---- 3. Half-screen "Aa" Typography Panel (anchored at H - 508) ----
     if (panel_ == PanelMode::Typography) {
         const int W = display_.width();
         const int H = display_.height();
-        const int top = H - 620;
+        const int top = H - 508;
         if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
         if (ev.type == EventType::Tap) {
             if (ev.y < top) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
@@ -955,76 +954,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 else if (seg == 1) cfg_.margin_x = 58;
                 else cfg_.margin_x = 88;
                 cfg_.save(); repaginate_current(); dirty_ = true;
-            } else if (ev.y >= top + 370 && ev.y < top + 490) {
+            } else if (ev.y >= top + 370) {
                 if (fonts_.empty()) fonts_ = api_.list_fonts();
                 font_page_ = 0;
                 panel_ = PanelMode::FontPicker;
                 dirty_ = true;
-            } else if (ev.y >= top + 490) {
-                load_bg_options();
-                bg_page_ = 0;
-                panel_ = PanelMode::BgPicker;
-                dirty_ = true;
-            }
-        }
-        return ReaderAction::None;
-    }
-
-    // ---- 3b. Half-screen Reading Background Color & Image Picker (anchored at H - 668) ----
-    if (panel_ == PanelMode::BgPicker) {
-        const int W = display_.width();
-        const int H = display_.height();
-        const int top = H - 668;
-        constexpr int kBgPerPage = 4;
-        int max_pages = std::max(1, static_cast<int>((bg_options_.size() + kBgPerPage - 1) / kBgPerPage));
-
-        if (ev.type == EventType::MenuToggle) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
-        if (ev.type == EventType::NextPage || ev.type == EventType::SwipeLeft) {
-            if (bg_page_ + 1 < max_pages) { ++bg_page_; dirty_ = true; }
-            return ReaderAction::None;
-        }
-        if (ev.type == EventType::PrevPage || ev.type == EventType::SwipeRight) {
-            if (bg_page_ > 0) { --bg_page_; dirty_ = true; }
-            return ReaderAction::None;
-        }
-        if (ev.type == EventType::Tap) {
-            if (ev.y < top) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
-            // Header: [‹ 返回排版] | 阅读背景 | [Wi-Fi 传图] [完成]
-            if (ev.y < top + 84) {
-                if (ev.x < 260) { panel_ = PanelMode::Typography; dirty_ = true; }
-                else if (ev.x >= W - 340 && ev.x < W - 150) { open_bg_wifi_upload(); }
-                else if (ev.x >= W - 150) { panel_ = PanelMode::None; dirty_ = true; }
-                return ReaderAction::None;
-            }
-            // Row 1: 4 solid background shade pills (y: top+96 .. top+184)
-            if (ev.y >= top + 96 && ev.y < top + 188 && ev.x >= 180 && ev.x <= W - 48) {
-                static const int kShades[4] = {255, 242, 230, 216};
-                int seg = std::clamp((ev.x - 180) * 4 / std::max(1, W - 228), 0, 3);
-                cfg_.bg_gray = kShades[seg];
-                cfg_.bg_image.clear();
-                cfg_.dark_mode = false;
-                cfg_.save();
-                dirty_ = true;
-                return ReaderAction::None;
-            }
-            // Footer pager (y > H - 78)
-            if (ev.y > H - 78) {
-                if (ev.x < W / 3 && bg_page_ > 0) { --bg_page_; dirty_ = true; }
-                else if (ev.x > (W * 2) / 3 && bg_page_ + 1 < max_pages) { ++bg_page_; dirty_ = true; }
-                return ReaderAction::None;
-            }
-            // Background image list rows (y: top+204 + row * 94, 4 per page)
-            int row = (ev.y - (top + 204)) / 94;
-            if (ev.y >= top + 204 && row >= 0 && row < kBgPerPage) {
-                size_t idx = static_cast<size_t>(bg_page_ * kBgPerPage + row);
-                if (idx < bg_options_.size()) {
-                    cfg_.bg_image = bg_options_[idx].path;
-                    cfg_.dark_mode = false;
-                    cfg_.save();
-                    bg_img_cache_path_.clear();
-                    turns_since_full_ = cfg_.full_refresh_every;
-                    dirty_ = true;
-                }
             }
         }
         return ReaderAction::None;
@@ -2006,7 +1940,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         const int W = canvas.width();
         const int H = canvas.height();
         Rect footer_rect{0, H - 56, W, 56};
-        fill_reading_bg_rect(canvas, footer_rect.x, footer_rect.y, footer_rect.w, footer_rect.h);
+        canvas.fill_rect(footer_rect.x, footer_rect.y, footer_rect.w, footer_rect.h, 255);
 
         std::string status_part;
         auto st_cur = download_mgr_.status_for(book_.book_id);
@@ -2063,7 +1997,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                          std::max(1, canvas.width() - std::max(0, cfg_.margin_x - 20) * 2),
                          std::max(1, y_max - y_min)};
             // Repaint ONLY the affected lines cleanly into canvas and push via FastPartial (DU/A2)
-            fill_reading_bg_rect(canvas, dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h);
+            canvas.fill_rect(dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h, 255);
             draw_page_highlights_and_selection(canvas, true);
             const PageLayout& pg = pages_[static_cast<size_t>(cur_page_)];
             for (const auto& line : pg.lines) {
@@ -2219,8 +2153,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         return;
     }
 
-    // Apply reading background (solid shade or bundled/custom E-Ink background texture image)
-    fill_reading_bg(canvas);
+    canvas.clear(255);
 
     // Crisp high-contrast header + Kindle-style bookmark ribbon in top-right corner when bookmarked
     std::string ch_title = (cur_chapter_pos_ < static_cast<int>(chapters_.size()))
@@ -2304,6 +2237,9 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         for (const auto& line : pg.lines) {
             font_.draw_text(canvas, line.x_offset, line.y_baseline, line.text, line.font_size, 0, line.is_heading);
         }
+        if (!bs_highlight_query_.empty() && !sel_active_) {
+            invert_search_highlights(canvas);
+        }
         if (sel_active_) {
             invert_active_selection(canvas);
             draw_selection_handles(canvas);
@@ -2383,8 +2319,6 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_typography_panel(canvas);
     } else if (panel_ == PanelMode::FontPicker) {
         render_font_panel(canvas);
-    } else if (panel_ == PanelMode::BgPicker) {
-        render_bg_panel(canvas);
     } else if (panel_ == PanelMode::Brightness) {
         render_brightness_panel(canvas);
     } else if (panel_ == PanelMode::NoteDetail) {
@@ -2393,8 +2327,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_dict_popup(canvas);
     }
 
-    bool custom_bg = !cfg_.dark_mode && (!cfg_.bg_image.empty() || cfg_.bg_gray < 255);
-    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_ || custom_bg);
+    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_);
     bool do_full = force_full_refresh || img_transition || (turns_since_full_ >= cfg_.full_refresh_every);
     if (do_full) turns_since_full_ = 0;
     if (panel_ == PanelMode::None) prev_page_had_images_ = has_images;
@@ -2586,7 +2519,7 @@ void ReaderView::render_main_menu(Canvas& canvas) {
 void ReaderView::render_typography_panel(Canvas& canvas) {
     const int W = canvas.width();
     const int H = canvas.height();
-    const int top = H - 620;
+    const int top = H - 508;
 
     canvas.fill_rect(0, top, W, H - top, 255);
     canvas.fill_rect(0, top, W, 2, 0);
@@ -2632,255 +2565,6 @@ void ReaderView::render_typography_panel(Canvas& canvas) {
     std::string fname = current_font_display_name() + "  ›";
     int fw = font_.measure_width(fname, 30);
     font_.draw_text(canvas, W - 56 - fw, top + 436, fname, 30, 0);
-
-    canvas.draw_hline(56, top + 482, W - 112, 210);
-
-    // Row 5: Reading background color & image entry
-    font_.draw_text(canvas, 56, top + 556, "背景", 30, 0);
-    std::string bname = current_bg_display_name() + "  ›";
-    int bw_txt = font_.measure_width(bname, 30);
-    font_.draw_text(canvas, W - 56 - bw_txt, top + 556, bname, 30, 0);
-}
-
-void ReaderView::load_bg_options() {
-    bg_options_.clear();
-    bg_options_.push_back({"无背景图（纯色）", ""});
-
-    auto friendly_name = [](const std::string& filename) -> std::string {
-        if (filename == "01_xuanzhi.jpg")  return "宣纸素纹（内置）";
-        if (filename == "02_shanshui.jpg") return "淡墨远山（内置）";
-        if (filename == "03_bamboo.jpg")   return "素雅竹影（内置）";
-        if (filename == "04_plum.jpg")     return "寒梅素笺（内置）";
-        size_t dot = filename.rfind('.');
-        return (dot != std::string::npos) ? filename.substr(0, dot) : filename;
-    };
-
-    auto scan_bg_dir = [&](const std::string& dir_path) {
-        DIR* dir = ::opendir(dir_path.c_str());
-        if (!dir) return;
-        std::vector<std::string> files;
-        while (struct dirent* ent = ::readdir(dir)) {
-            if (ent->d_name[0] == '.') continue;
-            std::string n(ent->d_name);
-            std::string low = n;
-            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            auto ends = [&](const char* suf) {
-                size_t sl = std::strlen(suf);
-                return low.size() > sl && low.compare(low.size() - sl, sl, suf) == 0;
-            };
-            if (ends(".jpg") || ends(".jpeg") || ends(".png") || ends(".bmp")) {
-                files.push_back(n);
-            }
-        }
-        ::closedir(dir);
-        std::sort(files.begin(), files.end());
-        for (const auto& f : files) {
-            std::string full = dir_path + "/" + f;
-            bool dup = false;
-            for (const auto& ex : bg_options_) {
-                if (ex.path == full) { dup = true; break; }
-            }
-            if (!dup) bg_options_.push_back({friendly_name(f), full});
-        }
-    };
-
-    // Ensure the 4 built-in E-Ink reading backgrounds are always materialized on disk
-    // (works even when upgraded via OTA from an older version that didn't unpack data/bg/)
-    {
-        std::string user_bg_dir = cfg_.data_dir + "/bg";
-        ::mkdir(cfg_.data_dir.c_str(), 0755);
-        ::mkdir(user_bg_dir.c_str(), 0755);
-        for (const auto& asset : kBuiltinBgAssets) {
-            std::string dst = user_bg_dir + "/" + asset.filename;
-            struct stat st{};
-            if (::stat(dst.c_str(), &st) != 0 || st.st_size == 0) {
-                std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
-                if (ofs.is_open()) {
-                    ofs.write(reinterpret_cast<const char*>(asset.data),
-                              static_cast<std::streamsize>(asset.len));
-                }
-            }
-        }
-    }
-
-    // 1. User & materialized built-in backgrounds in weread4kindle/bg/
-    scan_bg_dir(cfg_.data_dir + "/bg");
-    // 2. Also scan KUAL extension data/bg if any extra files exist there
-    scan_bg_dir("/mnt/us/extensions/weread4kindle/data/bg");
-}
-
-std::string ReaderView::current_bg_display_name() const {
-    if (cfg_.dark_mode) return "夜间深色";
-    if (!cfg_.bg_image.empty()) {
-        size_t sl = cfg_.bg_image.rfind('/');
-        std::string f = (sl != std::string::npos) ? cfg_.bg_image.substr(sl + 1) : cfg_.bg_image;
-        if (f == "01_xuanzhi.jpg")  return "宣纸素纹";
-        if (f == "02_shanshui.jpg") return "淡墨远山";
-        if (f == "03_bamboo.jpg")   return "素雅竹影";
-        if (f == "04_plum.jpg")     return "寒梅素笺";
-        size_t dot = f.rfind('.');
-        return (dot != std::string::npos) ? f.substr(0, dot) : f;
-    }
-    if (cfg_.bg_gray >= 250) return "纯白";
-    if (cfg_.bg_gray >= 236) return "素灰";
-    if (cfg_.bg_gray >= 224) return "柔灰";
-    return "暖灰纸";
-}
-
-void ReaderView::ensure_bg_image_loaded(int W, int H) {
-    if (cfg_.bg_image.empty()) return;
-    if (bg_img_cache_path_ == cfg_.bg_image &&
-        bg_img_cache_.width == W && bg_img_cache_.height == H) {
-        return;
-    }
-    GrayImage gi;
-    if (load_eink_image(cfg_.bg_image, W, H, gi, ImageFitMode::Cover)) {
-        // Analyze tonal range so both ultra-pale built-in stationery and dark user photos
-        // render with crisp, clearly visible 16-level E-Ink contrast while keeping black text sharp.
-        uint8_t min_p = 255;
-        for (size_t i = 0; i < gi.pixels.size(); i += 13) {
-            if (gi.pixels[i] < min_p) min_p = gi.pixels[i];
-        }
-        if (min_p >= 185 && min_p < 250) {
-            // Very pale stationery (e.g. built-in Xuan paper / ink wash): preserve pure white (>=250)
-            // and deepen the faint ink strokes into [115..238] so they are clearly visible on 16-level E-Ink!
-            int span = std::max(1, 250 - static_cast<int>(min_p));
-            for (uint8_t& p : gi.pixels) {
-                if (p >= 250) {
-                    p = 255;
-                } else {
-                    int t = (static_cast<int>(p) - static_cast<int>(min_p)) * 123 / span;
-                    p = static_cast<uint8_t>(std::clamp(115 + t, 115, 238));
-                }
-            }
-        } else if (min_p < 140) {
-            // Dark user-uploaded photo: lift gently into [155..255] so artwork stays clear & text stays legible
-            for (uint8_t& p : gi.pixels) {
-                p = static_cast<uint8_t>(155 + (static_cast<int>(p) * 100) / 255);
-            }
-        }
-        bg_img_cache_ = std::move(gi);
-        bg_img_cache_path_ = cfg_.bg_image;
-    } else {
-        bg_img_cache_ = GrayImage{};
-        bg_img_cache_path_.clear();
-    }
-}
-
-void ReaderView::fill_reading_bg(Canvas& canvas) {
-    if (cfg_.dark_mode) {
-        canvas.clear(255); // Will be inverted to pure black at end of render()
-        return;
-    }
-    if (!cfg_.bg_image.empty()) {
-        ensure_bg_image_loaded(canvas.width(), canvas.height());
-        if (bg_img_cache_.width == canvas.width() && bg_img_cache_.height == canvas.height()) {
-            canvas.blit_gray(0, 0, bg_img_cache_.width, bg_img_cache_.height, bg_img_cache_.pixels.data());
-            return;
-        }
-    }
-    canvas.clear(static_cast<uint8_t>(std::clamp(cfg_.bg_gray, 180, 255)));
-}
-
-void ReaderView::fill_reading_bg_rect(Canvas& canvas, int rx, int ry, int rw, int rh) {
-    if (cfg_.dark_mode) {
-        canvas.fill_rect(rx, ry, rw, rh, 255);
-        return;
-    }
-    if (!cfg_.bg_image.empty()) {
-        ensure_bg_image_loaded(canvas.width(), canvas.height());
-        if (bg_img_cache_.width == canvas.width() && bg_img_cache_.height == canvas.height()) {
-            int x0 = std::max(0, rx), y0 = std::max(0, ry);
-            int x1 = std::min(canvas.width(), rx + rw), y1 = std::min(canvas.height(), ry + rh);
-            for (int y = y0; y < y1; ++y) {
-                const uint8_t* src_row = bg_img_cache_.pixels.data() + static_cast<size_t>(y) * bg_img_cache_.width;
-                for (int x = x0; x < x1; ++x) {
-                    canvas.set_pixel(x, y, src_row[x]);
-                }
-            }
-            return;
-        }
-    }
-    canvas.fill_rect(rx, ry, rw, rh, static_cast<uint8_t>(std::clamp(cfg_.bg_gray, 180, 255)));
-}
-
-void ReaderView::render_bg_panel(Canvas& canvas) {
-    const int W = canvas.width();
-    const int H = canvas.height();
-    const int top = H - 668;
-    constexpr int kBgPerPage = 4;
-
-    canvas.fill_rect(0, top, W, H - top, 255);
-    canvas.fill_rect(0, top, W, 2, 0);
-
-    // Header: [‹ 返回排版] | 阅读背景 | [Wi-Fi 传图] | [完成]
-    font_.draw_text(canvas, 44, top + 56, "‹ 返回排版", 26, 40);
-    int tw = font_.measure_width("阅读背景", 30);
-    font_.draw_text(canvas, (W - tw) / 2 - 48, top + 56, "阅读背景", 30, 0, true);
-    int wbx = W - 332;
-    canvas.fill_rect(wbx, top + 20, 174, 48, 242);
-    canvas.stroke_rect(wbx, top + 20, 174, 48, 2, 0);
-    int wbw = font_.measure_width("Wi-Fi 传图", 22);
-    font_.draw_text(canvas, wbx + (174 - wbw) / 2, top + 52, "Wi-Fi 传图", 22, 0, true);
-    int cw = font_.measure_width("完成", 26);
-    font_.draw_text(canvas, W - 44 - cw, top + 56, "完成", 26, 0);
-    canvas.draw_hline(40, top + 84, W - 80, 200);
-
-    // Row 1: 4 solid background shade pills
-    font_.draw_text(canvas, 56, top + 148, "底色", 28, 0);
-    static const int kShades[4] = {255, 242, 230, 216};
-    static const char* kShadeNames[4] = {"纯白", "素灰", "柔灰", "暖灰纸"};
-    int gap = 16;
-    int sw = (W - 180 - 48 - gap * 3) / 4;
-    for (int i = 0; i < 4; ++i) {
-        int sx = 180 + i * (sw + gap);
-        int sy = top + 106;
-        bool active = (!cfg_.dark_mode && cfg_.bg_image.empty() && cfg_.bg_gray == kShades[i]);
-        canvas.fill_rect(sx, sy, sw, 64, static_cast<uint8_t>(kShades[i]));
-        canvas.stroke_rect(sx, sy, sw, 64, active ? 4 : 2, active ? 0 : 120);
-        int lw = font_.measure_width(kShadeNames[i], 24, active);
-        font_.draw_text(canvas, sx + (sw - lw) / 2, sy + 42, kShadeNames[i], 24, 0, active);
-    }
-    canvas.draw_hline(56, top + 190, W - 112, 200);
-
-    // Rows 2..5: Background images list (4 per page)
-    size_t start = static_cast<size_t>(bg_page_ * kBgPerPage);
-    size_t end = std::min(bg_options_.size(), start + kBgPerPage);
-    for (size_t i = start; i < end; ++i) {
-        int row = static_cast<int>(i - start);
-        int ry = top + 204 + row * 94;
-        const auto& opt = bg_options_[i];
-        bool is_active = (!cfg_.dark_mode && cfg_.bg_image == opt.path);
-
-        font_.draw_text_clipped(canvas, 56, ry + 58, W - 260, opt.name, 28, 0, is_active);
-        if (is_active) {
-            int bx = W - 196, by = ry + 20, bw = 140, bh = 50;
-            canvas.fill_rect(bx, by, bw, bh, 0);
-            int lw = font_.measure_width("使用中", 24);
-            font_.draw_text(canvas, bx + (bw - lw) / 2, by + 34, "使用中", 24, 255);
-        } else {
-            int lw = font_.measure_width("选用", 25);
-            font_.draw_text(canvas, W - 76 - lw, ry + 58, "选用", 25, 60);
-        }
-        canvas.draw_hline(56, ry + 92, W - 112, 225);
-    }
-
-    // Footer pager + custom folder hint
-    int max_pages = std::max(1, static_cast<int>((bg_options_.size() + kBgPerPage - 1) / kBgPerPage));
-    if (max_pages > 1) {
-        std::string pinfo = std::to_string(bg_page_ + 1) + " / " + std::to_string(max_pages);
-        int pw = font_.measure_width(pinfo, 24);
-        font_.draw_text(canvas, (W - pw) / 2, H - 30, pinfo, 24, 80);
-        if (bg_page_ > 0) font_.draw_text(canvas, 56, H - 30, "‹ 上一页", 24, 0);
-        if (bg_page_ + 1 < max_pages) {
-            int nw = font_.measure_width("下一页 ›", 24);
-            font_.draw_text(canvas, W - 56 - nw, H - 30, "下一页 ›", 24, 0);
-        }
-    } else {
-        std::string hint = "支持将自定义图片放入 weread4kindle/bg/ 目录";
-        int hw = font_.measure_width(hint, 22);
-        font_.draw_text(canvas, (W - hw) / 2, H - 30, hint, 22, 100);
-    }
 }
 
 void ReaderView::render_font_panel(Canvas& canvas) {
@@ -4210,27 +3894,20 @@ void ReaderView::draw_page_highlights_and_selection(Canvas& canvas, bool for_dra
     if (page_chars_.empty()) return;
     if (!for_drag_only) page_note_boxes_.clear();
 
-    auto draw_span = [&](size_t byte_start, size_t byte_end, bool is_selection, int note_idx, bool has_thought) {
+    auto draw_span = [&](size_t byte_start, size_t byte_end, int note_idx, bool has_thought) {
         int cur_line = -1;
         int run_x0 = 0, run_x1 = 0, run_y_top = 0, run_y_base = 0;
         auto flush_run = [&]() {
             if (cur_line < 0 || run_x1 <= run_x0) return;
-            if (is_selection) {
-                if (!for_drag_only) {
-                    canvas.fill_rect(run_x0, run_y_top - 4, run_x1 - run_x0, run_y_base - run_y_top + 12, 222);
-                }
-                canvas.fill_rect(run_x0, run_y_base + 5, run_x1 - run_x0, 5, 0);
+            // Crisp WeRead-style underline; double underline when a thought is attached!
+            if (has_thought) {
+                canvas.fill_rect(run_x0, run_y_base + 5, run_x1 - run_x0, 3, 0);
+                canvas.fill_rect(run_x0, run_y_base + 11, run_x1 - run_x0, 2, 60);
             } else {
-                // Crisp WeRead-style underline; double underline when a thought is attached!
-                if (has_thought) {
-                    canvas.fill_rect(run_x0, run_y_base + 5, run_x1 - run_x0, 3, 0);
-                    canvas.fill_rect(run_x0, run_y_base + 11, run_x1 - run_x0, 2, 60);
-                } else {
-                    canvas.fill_rect(run_x0, run_y_base + 7, run_x1 - run_x0, 3, 35);
-                }
-                if (!for_drag_only && note_idx >= 0) {
-                    page_note_boxes_.push_back(PageNoteBox{note_idx, run_x0, run_y_top - 4, run_x1, run_y_base + 12});
-                }
+                canvas.fill_rect(run_x0, run_y_base + 7, run_x1 - run_x0, 3, 35);
+            }
+            if (!for_drag_only && note_idx >= 0) {
+                page_note_boxes_.push_back(PageNoteBox{note_idx, run_x0, run_y_top - 4, run_x1, run_y_base + 12});
             }
             cur_line = -1;
         };
@@ -4259,7 +3936,7 @@ void ReaderView::draw_page_highlights_and_selection(Canvas& canvas, bool for_dra
             bool has_th = !n.thought.empty();
             size_t found = page_plain_text_.find(n.mark_text);
             if (found != std::string::npos) {
-                draw_span(found, found + n.mark_text.size(), false, ni, has_th);
+                draw_span(found, found + n.mark_text.size(), ni, has_th);
             } else {
                 // Also match prefix/suffix if highlight spans across page boundary
                 size_t probe_len = std::min<size_t>(n.mark_text.size(), 24);
@@ -4267,21 +3944,44 @@ void ReaderView::draw_page_highlights_and_selection(Canvas& canvas, bool for_dra
                        (static_cast<unsigned char>(n.mark_text[probe_len]) & 0xC0) == 0x80) ++probe_len;
                 size_t pf = page_plain_text_.find(n.mark_text.substr(0, probe_len));
                 if (pf != std::string::npos) {
-                    draw_span(pf, std::min(page_plain_text_.size(), pf + n.mark_text.size()), false, ni, has_th);
+                    draw_span(pf, std::min(page_plain_text_.size(), pf + n.mark_text.size()), ni, has_th);
                 }
             }
         }
     }
 
-    // 2. Active drag/menu selection is rendered post-text via invert_active_selection() (crisp black-bg white-text!)
+    // 2. Active drag/menu selection and in-book search hits are rendered post-text
+    //    via invert_active_selection() / invert_search_highlights() (crisp black-bg white-text!)
+}
 
-    // 3. In-book search keyword highlight (so eyes immediately lock onto matched term!)
-    if (!for_drag_only && !bs_highlight_query_.empty() && bs_highlight_query_.size() <= page_plain_text_.size()) {
-        size_t pos = 0;
-        while ((pos = page_plain_text_.find(bs_highlight_query_, pos)) != std::string::npos) {
-            draw_span(pos, pos + bs_highlight_query_.size(), true, -1, false);
-            pos += bs_highlight_query_.size();
+void ReaderView::invert_search_highlights(Canvas& canvas) const {
+    if (bs_highlight_query_.empty() || page_chars_.empty() || bs_highlight_query_.size() > page_plain_text_.size()) return;
+    size_t pos = 0;
+    while ((pos = page_plain_text_.find(bs_highlight_query_, pos)) != std::string::npos) {
+        size_t byte_start = pos;
+        size_t byte_end = pos + bs_highlight_query_.size();
+        int cur_line = -1;
+        int run_x0 = 0, run_x1 = 0, run_y_top = 0, run_y_base = 0;
+        auto flush_run = [&]() {
+            if (cur_line < 0 || run_x1 <= run_x0) return;
+            invert_canvas_rect(canvas, run_x0, run_y_top - 4, run_x1 - run_x0, run_y_base - run_y_top + 12);
+            cur_line = -1;
+        };
+        for (const auto& b : page_chars_) {
+            if (b.byte_pos + b.byte_len <= byte_start || b.byte_pos >= byte_end) continue;
+            if (b.line_idx != cur_line) {
+                flush_run();
+                cur_line = b.line_idx;
+                run_x0 = b.x0;
+                run_x1 = b.x1;
+                run_y_top = b.y_top;
+                run_y_base = b.y_base;
+            } else {
+                run_x1 = b.x1;
+            }
         }
+        flush_run();
+        pos += bs_highlight_query_.size();
     }
 }
 
@@ -5138,22 +4838,10 @@ void ReaderView::open_dict_manager() {
 }
 
 void ReaderView::open_dict_wifi_upload() {
-    wifi_bg_mode_ = false;
     if (!dict_wifi_) {
         dict_wifi_ = std::make_unique<DictWifiServer>(dict_, cfg_);
     }
-    dict_wifi_->start(8088, false);
-    last_wifi_rev_ = dict_wifi_->status().revision;
-    panel_ = PanelMode::DictWifiUpload;
-    dirty_ = true;
-}
-
-void ReaderView::open_bg_wifi_upload() {
-    wifi_bg_mode_ = true;
-    if (!dict_wifi_) {
-        dict_wifi_ = std::make_unique<DictWifiServer>(dict_, cfg_);
-    }
-    dict_wifi_->start(8088, true);
+    dict_wifi_->start(8088);
     last_wifi_rev_ = dict_wifi_->status().revision;
     panel_ = PanelMode::DictWifiUpload;
     dirty_ = true;
@@ -5161,14 +4849,6 @@ void ReaderView::open_bg_wifi_upload() {
 
 void ReaderView::close_dict_wifi_upload() {
     if (dict_wifi_) dict_wifi_->stop();
-    if (wifi_bg_mode_) {
-        wifi_bg_mode_ = false;
-        load_bg_options();
-        bg_page_ = 0;
-        panel_ = PanelMode::BgPicker;
-        dirty_ = true;
-        return;
-    }
     dict_.reload_local_dicts();
     dict_local_items_ = dict_.list_local_dicts();
     dict_catalog_ = dict_.list_catalog();
@@ -5347,7 +5027,7 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     canvas.clear(255);
 
     // Top bar
-    font_.draw_text(canvas, 48, 72, wifi_bg_mode_ ? "Wi-Fi 传背景图" : "Wi-Fi 传词典", 38, 0, true);
+    font_.draw_text(canvas, 48, 72, "Wi-Fi 传词典", 38, 0, true);
     int bx = W - 228;
     canvas.stroke_rect(bx, 30, 184, 54, 2, 0);
     int bw = font_.measure_width("停止并返回", 25);
@@ -5380,21 +5060,14 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     font_.draw_text(canvas, 72, gy, "使用步骤：", 28, 0, true);
     font_.draw_text_clipped(canvas, 72, gy + 50, W - 144, "1. 确保手机或电脑与 Kindle 连接同一个 Wi-Fi 网络", 26, 40);
     font_.draw_text_clipped(canvas, 72, gy + 96, W - 144, "2. 手机扫码，或在浏览器地址栏输入上方网址", 26, 40);
-    if (wifi_bg_mode_) {
-        font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 从手机相册或电脑选择 JPG / PNG 图片上传（支持多选）", 26, 40);
-        font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传完成后点「停止并返回」即可在阅读背景中选用", 26, 40);
-    } else {
-        font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 上传任意 StarDict 词典 .zip 包（或直接粘贴网盘/NAS直链）", 26, 40);
-        font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传后 Kindle 自动流式解压到 dict 目录，立即生效", 26, 40);
-    }
+    font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 上传任意 StarDict 词典 .zip 包（或直接粘贴网盘/NAS直链）", 26, 40);
+    font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传后 Kindle 自动流式解压到 dict 目录，立即生效", 26, 40);
 
     // Live status card
     int sy = 960;
     canvas.fill_rect(64, sy, W - 128, 160, 248);
     canvas.stroke_rect(64, sy, W - 128, 160, 2, 120);
-    std::string st_hdr = wifi_bg_mode_
-        ? ("当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 张背景图）")
-        : ("当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 本词典）");
+    std::string st_hdr = "当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 本词典）";
     font_.draw_text(canvas, 92, sy + 52, st_hdr, 26, 70, true);
     font_.draw_text_clipped(canvas, 92, sy + 112, W - 184,
                             ws.message.empty() ? "等待手机或电脑连接上传..." : ws.message, 30, 0, true);
@@ -5402,9 +5075,7 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     // Bottom hint
     canvas.draw_hline(0, H - 84, W, 180);
     font_.draw_text_clipped(canvas, 48, H - 32, W - 96,
-                            wifi_bg_mode_
-                                ? "提示：传图期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」选用新背景。"
-                                : "提示：传词典期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」关闭服务。",
+                            "提示：传词典期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」关闭服务。",
                             23, 90);
 }
 

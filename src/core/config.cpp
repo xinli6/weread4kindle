@@ -42,8 +42,6 @@ bool AppConfig::load() {
     if (j["margin_bottom"].is_number()) margin_bottom = j["margin_bottom"].as_int(margin_bottom);
     if (j["full_refresh_every"].is_number()) full_refresh_every = j["full_refresh_every"].as_int(full_refresh_every);
     if (j["dark_mode"].is_bool()) dark_mode = j["dark_mode"].as_bool(dark_mode);
-    if (j["bg_gray"].is_number()) bg_gray = j["bg_gray"].as_int(bg_gray);
-    if (j["bg_image"].is_string()) bg_image = j["bg_image"].as_string();
     if (j["sync_interval_sec"].is_number()) sync_interval_sec = j["sync_interval_sec"].as_int(sync_interval_sec);
     if (j["idle_timeout_sec"].is_number()) idle_timeout_sec = j["idle_timeout_sec"].as_int(idle_timeout_sec);
     if (j["last_book_id"].is_string()) last_book_id = j["last_book_id"].as_string();
@@ -66,8 +64,6 @@ bool AppConfig::save() const {
     j["margin_bottom"] = margin_bottom;
     j["full_refresh_every"] = full_refresh_every;
     j["dark_mode"] = dark_mode;
-    j["bg_gray"] = bg_gray;
-    if (!bg_image.empty()) j["bg_image"] = bg_image;
     j["sync_interval_sec"] = sync_interval_sec;
     j["idle_timeout_sec"] = idle_timeout_sec;
     j["last_book_id"] = last_book_id;

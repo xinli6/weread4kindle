@@ -44,9 +44,8 @@ private:
     enum class PanelMode {
         None,
         MainMenu,      // Official E-Ink top bar + bottom progress & 4-tab bar
-        Typography,    // Official "Aa" half-screen panel (font size, spacing, margin, font & bg entry)
+        Typography,    // Official "Aa" half-screen panel (font size, spacing, margin, font entry)
         FontPicker,    // Official half-screen font list (live preview in top half!)
-        BgPicker,      // Half-screen reading background shade & image picker (live preview!)
         Brightness,    // Official half-screen frontlight control
         Toc,           // Chapter list
         BookSearch,    // In-book full-text instant search
@@ -66,17 +65,11 @@ private:
     void start_background_download(bool force_refresh = false);
     void run_font_download(Canvas& canvas, int font_idx);
     std::string current_font_display_name() const;
-    void load_bg_options();
-    std::string current_bg_display_name() const;
-    void ensure_bg_image_loaded(int W, int H);
-    void fill_reading_bg(Canvas& canvas);
-    void fill_reading_bg_rect(Canvas& canvas, int rx, int ry, int rw, int rh);
 
     void render_top_bar(Canvas& canvas);
     void render_main_menu(Canvas& canvas);
     void render_typography_panel(Canvas& canvas);
     void render_font_panel(Canvas& canvas);
-    void render_bg_panel(Canvas& canvas);
     void render_brightness_panel(Canvas& canvas);
     void render_toc_overlay(Canvas& canvas);
     void render_book_search(Canvas& canvas);
@@ -89,7 +82,6 @@ private:
     void open_dict_lookup(const std::string& word);
     void open_dict_manager();
     void open_dict_wifi_upload();
-    void open_bg_wifi_upload();
     void close_dict_wifi_upload();
     void rebuild_dict_lines();
     void open_book_detail();
@@ -134,6 +126,7 @@ private:
     std::string selected_plain_text(int& out_start_byte, int& out_end_byte) const;
     int find_overlapping_note_idx() const;
     void draw_page_highlights_and_selection(Canvas& canvas, bool for_drag_only = false);
+    void invert_search_highlights(Canvas& canvas) const;
     void invert_active_selection(Canvas& canvas) const;
     void draw_selection_handles(Canvas& canvas) const;
     void draw_selection_menu(Canvas& canvas);
@@ -182,14 +175,6 @@ private:
     int pending_font_download_idx_ = -1;
     std::vector<FontItem> fonts_;
     int font_page_ = 0;
-    struct BgOption {
-        std::string name;
-        std::string path; // empty = solid bg_gray color
-    };
-    std::vector<BgOption> bg_options_;
-    int bg_page_ = 0;
-    GrayImage bg_img_cache_;
-    std::string bg_img_cache_path_;
     int toc_page_ = 0;
     bool toc_top_only_ = false;
     std::set<int> toc_collapsed_groups_;
@@ -236,7 +221,6 @@ private:
     int dict_mgr_page_ = 0;
     uint64_t last_dict_dl_rev_ = 0;
     std::unique_ptr<DictWifiServer> dict_wifi_;
-    bool wifi_bg_mode_ = false;
     uint64_t last_wifi_rev_ = 0;
 
     // Jump-back state (return to previous page after in-book search or TOC jump)

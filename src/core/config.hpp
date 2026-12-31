@@ -3,7 +3,7 @@
 
 namespace wr {
 
-constexpr const char* kAppVersion = "v2.7.7";
+constexpr const char* kAppVersion = "v2.7.8";
 
 struct AppConfig {
     std::string data_dir = "./data";
@@ -15,8 +15,6 @@ struct AppConfig {
     int margin_bottom = 68;
     int full_refresh_every = 8;          // Full GC16 refresh every N page turns to clear ghosting
     bool dark_mode = false;              // Night / Dark reading mode (white text on pure black)
-    int bg_gray = 255;                   // Reading background gray level (255=white, 242/230/216=tinted paper)
-    std::string bg_image;                // Optional reading background image path (empty = solid bg_gray)
     int sync_interval_sec = 60;          // Periodic reading time/progress heartbeat
     int idle_timeout_sec = 180;          // Stop counting reading time after 3 min no page turn
     std::string last_book_id;
