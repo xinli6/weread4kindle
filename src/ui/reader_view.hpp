@@ -89,6 +89,7 @@ private:
     void open_dict_lookup(const std::string& word);
     void open_dict_manager();
     void open_dict_wifi_upload();
+    void open_bg_wifi_upload();
     void close_dict_wifi_upload();
     void rebuild_dict_lines();
     void open_book_detail();
@@ -234,6 +235,7 @@ private:
     int dict_mgr_page_ = 0;
     uint64_t last_dict_dl_rev_ = 0;
     std::unique_ptr<DictWifiServer> dict_wifi_;
+    bool wifi_bg_mode_ = false;
     uint64_t last_wifi_rev_ = 0;
 
     // Jump-back state (return to previous page after in-book search or TOC jump)
@@ -276,6 +278,7 @@ private:
     int th_start_off_ = 0;
     int th_end_off_ = 0;
     int turns_since_full_ = 0;
+    bool prev_page_had_images_ = false;
     bool dirty_ = true;
     bool footer_dirty_ = false;
     std::string error_msg_;

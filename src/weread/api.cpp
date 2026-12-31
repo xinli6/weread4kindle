@@ -752,6 +752,23 @@ std::string extract_mp_picture_post(const std::string& html) {
     return out;
 }
 
+bool is_mp_rate_limit_html(const std::string& html) {
+    if (html.empty()) return true;
+    if (html.find("id=\"js_content\"") != std::string::npos ||
+        html.find("id='js_content'") != std::string::npos) {
+        return false;
+    }
+    if (html.size() < 8192) {
+        if (html.find("操作频繁") != std::string::npos ||
+            html.find("请稍后再试") != std::string::npos ||
+            html.find("访问过于频繁") != std::string::npos ||
+            html.find("当前环境异常") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::string& review_id,
@@ -769,17 +786,32 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
             ss << ifs.rdbuf();
             std::string cached = ss.str();
             if (cached.rfind("<!--mpClean:3-->", 0) == 0 && cached.size() > 18) {
-                out_html = cached.substr(cached.find('\n') + 1);
-                return true;
+                std::string body = cached.substr(cached.find('\n') + 1);
+                if (!is_mp_rate_limit_html(body)) {
+                    out_html = std::move(body);
+                    return true;
+                }
+                // Auto-heal poisoned cache from previous WeChat rate-limit response
+                ifs.close();
+                std::remove(cache_path.c_str());
+                log_warn("WeReadApi", "Purged poisoned rate-limit MP cache for " + review_id);
             }
         }
     }
 
     std::string url = "https://weread.qq.com/web/mp/content?reviewId=" + weread_percent_encode(review_id);
-    auto r = http_.get(url);
-    if (!r.ok()) r = http_.get(url);
+    std::string mp_referer = "https://weread.qq.com/web/mp/reader/" + weread_hash_id(book_id);
+    std::map<std::string, std::string> mp_hdrs = {{"Referer", mp_referer}};
+
+    auto r = http_.get(url, mp_hdrs);
+    if (!r.ok()) r = http_.get(url, mp_hdrs);
     if (r.ok() && r.body.find("-2012") != std::string::npos && try_renew_session()) {
-        r = http_.get(url);
+        r = http_.get(url, mp_hdrs);
+    }
+    if (r.ok() && is_mp_rate_limit_html(r.body)) {
+        // Brief backoff & single retry with Referer header if WeChat rate-limited the burst
+        ::usleep(1500000);
+        r = http_.get(url, mp_hdrs);
     }
     if (!r.ok() || r.body.empty()) {
         if (err) *err = "公众号文章内容获取失败，请检查网络后重试";
@@ -802,6 +834,11 @@ bool WeReadApi::fetch_mp_article_content(const std::string& book_id, const std::
             if (d.empty()) d = j["content"].as_string();
             if (!d.empty()) html = std::move(d);
         }
+    }
+
+    if (is_mp_rate_limit_html(html)) {
+        if (err) *err = "微信接口限流（操作频繁），请稍等几秒后重试";
+        return false;
     }
 
     // Slice clean article body (#js_content); if absent (WeChat 图文消息/小绿书), extract from inline script!
@@ -2828,6 +2865,25 @@ bool WeReadApi::install_app_update(const UpdateInfo& info,
             new_sh, nullptr)) {
         ::chmod(new_sh.c_str(), 0755);
         std::rename(new_sh.c_str(), dst_sh.c_str());
+    }
+
+    // Also extract bundled E-Ink reading background images into ../data/bg/ if present in ZIP
+    {
+        std::string data_dir = bin_dir + "/../data";
+        std::string bg_dir = data_dir + "/bg";
+        ::mkdir(data_dir.c_str(), 0755);
+        ::mkdir(bg_dir.c_str(), 0755);
+        for (const char* bg_fn : {"01_xuanzhi.jpg", "02_shanshui.jpg", "03_bamboo.jpg", "04_plum.jpg"}) {
+            std::string suffix = std::string("/data/bg/") + bg_fn;
+            std::string dst_bg = bg_dir + "/" + bg_fn;
+            extract_zip_entry(
+                zip_tmp,
+                [&](const std::string& fn) {
+                    return fn.size() >= suffix.size() &&
+                           fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) == 0;
+                },
+                dst_bg, nullptr);
+        }
     }
 
     std::remove(zip_tmp.c_str());

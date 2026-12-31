@@ -26,7 +26,7 @@ public:
     DictWifiServer(DictService& dict, const AppConfig& cfg);
     ~DictWifiServer();
 
-    bool start(int preferred_port = 8088);
+    bool start(int preferred_port = 8088, bool bg_mode = false);
     void stop();
     DictWifiStatus status() const;
 
@@ -41,6 +41,7 @@ private:
 
     int listen_fd_ = -1;
     std::atomic<bool> stop_flag_{false};
+    bool bg_mode_ = false;
     std::thread worker_;
 
     mutable std::mutex mu_;

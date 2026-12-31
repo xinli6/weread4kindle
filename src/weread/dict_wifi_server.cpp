@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -164,6 +165,57 @@ async function importUrl(){
 refreshList();
 </script></body></html>)HTML";
 
+const char* kBgUploadHtml = R"HTML(<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信读书 Kindle · Wi-Fi 传阅读背景图</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:24px auto;padding:0 16px;background:#f6f7f9;color:#222}
+h1{font-size:20px;margin:0 0 6px}
+.sub{color:#666;font-size:13px;margin-bottom:18px}
+.card{background:#fff;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.card h2{font-size:15px;margin:0 0 10px}
+input[type=file]{width:100%;box-sizing:border-box;padding:10px;border:1px solid #d0d5dd;border-radius:8px;font-size:14px;margin-bottom:10px}
+button{width:100%;padding:11px;border:0;border-radius:8px;background:#111;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+button:disabled{background:#999}
+.bar{height:10px;background:#e5e7eb;border-radius:5px;overflow:hidden;margin:10px 0;display:none}
+.bar>div{height:100%;width:0;background:#111;transition:width .15s}
+.msg{font-size:13px;color:#333;white-space:pre-wrap;margin-top:6px}
+</style></head><body>
+<h1>微信读书 for Kindle · Wi-Fi 传背景图</h1>
+<div class="sub">从手机相册或电脑选择任意 JPG / PNG 图片上传到 Kindle（较深图片会自动柔和提亮为淡雅阅读底纹）</div>
+<div class="card">
+  <h2>选择阅读背景图片（支持多选）</h2>
+  <input id="f" type="file" accept="image/jpeg,image/png,image/bmp,.jpg,.jpeg,.png,.bmp" multiple>
+  <button id="b1" onclick="uploadBgs()">上传到 Kindle</button>
+  <div class="bar" id="bar"><div id="fill"></div></div>
+  <div class="msg" id="m1"></div>
+</div>
+<script>
+async function uploadBgs(){
+  const inp=document.getElementById('f');const m=document.getElementById('m1');
+  if(!inp.files.length){m.textContent='请先选择至少一张图片';return;}
+  const btn=document.getElementById('b1');const bar=document.getElementById('bar');const fill=document.getElementById('fill');
+  btn.disabled=true;bar.style.display='block';
+  let okCnt=0;
+  for(let i=0;i<inp.files.length;i++){
+    const file=inp.files[i];
+    fill.style.width='0%';
+    m.textContent='正在上传 ('+(i+1)+'/'+inp.files.length+') '+file.name+' ...';
+    await new Promise(resolve=>{
+      const xhr=new XMLHttpRequest();
+      xhr.open('POST','/upload-bg?name='+encodeURIComponent(file.name));
+      xhr.upload.onprogress=e=>{if(e.lengthComputable)fill.style.width=Math.round(e.loaded*100/e.total)+'%';};
+      xhr.onload=()=>{try{const j=JSON.parse(xhr.responseText);if(j.ok)okCnt++;else m.textContent='失败：'+(j.err||'未知错误');}catch(e){}resolve();};
+      xhr.onerror=()=>{m.textContent='网络中断，请确认 Kindle 未休眠且在同一 Wi-Fi';resolve();};
+      xhr.send(file);
+    });
+  }
+  btn.disabled=false;
+  m.textContent='上传完成！成功导入 '+okCnt+' 张背景图，点击 Kindle 右上角「停止并返回」即可选用。';
+}
+</script></body></html>)HTML";
+
 } // namespace
 
 DictWifiServer::DictWifiServer(DictService& dict, const AppConfig& cfg)
@@ -195,9 +247,10 @@ std::string DictWifiServer::detect_lan_ip() {
     return best.empty() ? "127.0.0.1" : best;
 }
 
-bool DictWifiServer::start(int preferred_port) {
+bool DictWifiServer::start(int preferred_port, bool bg_mode) {
     stop();
     stop_flag_.store(false);
+    bg_mode_ = bg_mode;
 
     int fd = -1;
     int bound_port = 0;
@@ -356,7 +409,82 @@ void DictWifiServer::handle_client(int cfd) {
     }
 
     if (method == "GET" && (target == "/" || target.rfind("/?", 0) == 0)) {
-        send_http(cfd, 200, "OK", "text/html; charset=utf-8", kUploadHtml);
+        send_http(cfd, 200, "OK", "text/html; charset=utf-8", bg_mode_ ? kBgUploadHtml : kUploadHtml);
+        return;
+    }
+
+    if (method == "POST" && target.rfind("/upload-bg", 0) == 0) {
+        if (content_len <= 0 || content_len > 32LL * 1024 * 1024) {
+            send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"err\":\"图片大小需在 32MB 以内\"}");
+            return;
+        }
+        std::string raw_name = "custom_bg.jpg";
+        size_t np = target.find("name=");
+        if (np != std::string::npos) {
+            size_t amp = target.find('&', np + 5);
+            raw_name = url_decode(target.substr(np + 5, amp == std::string::npos ? std::string::npos : amp - (np + 5)));
+        }
+        // Keep extension (.jpg/.jpeg/.png/.bmp) and sanitize filename
+        std::string ext = ".jpg";
+        size_t dot = raw_name.rfind('.');
+        if (dot != std::string::npos) {
+            std::string e = raw_name.substr(dot);
+            for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".bmp") ext = e;
+        }
+        std::string safe_base;
+        std::string stem = (dot != std::string::npos) ? raw_name.substr(0, dot) : raw_name;
+        for (unsigned char c : stem) {
+            if (c >= 0x20 && c != '/' && c != '\\' && c != ':' && c != '*' &&
+                c != '?' && c != '"' && c != '<' && c != '>' && c != '|') {
+                safe_base.push_back(static_cast<char>(c));
+            }
+        }
+        if (safe_base.empty()) safe_base = "bg_" + std::to_string(std::time(nullptr));
+        if (safe_base.size() > 64) {
+            size_t cut = 64;
+            while (cut > 0 && (static_cast<unsigned char>(safe_base[cut]) & 0xC0) == 0x80) --cut;
+            safe_base.resize(cut);
+        }
+        std::string bg_root = cfg_.data_dir + "/bg";
+        ::mkdir(bg_root.c_str(), 0755);
+        std::string out_path = bg_root + "/" + safe_base + ext;
+        std::string tmp_path = out_path + ".tmp";
+
+        FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!fp) {
+            send_http(cfd, 500, "Internal Server Error", "application/json", "{\"ok\":false,\"err\":\"无法保存图片\"}");
+            return;
+        }
+        int64_t received = 0;
+        if (!body_prefix.empty()) {
+            size_t w = std::min<size_t>(body_prefix.size(), static_cast<size_t>(content_len));
+            std::fwrite(body_prefix.data(), 1, w, fp);
+            received += static_cast<int64_t>(w);
+        }
+        std::vector<char> buf(65536);
+        set_status_msg("正在接收背景图: " + safe_base + ext);
+        while (received < content_len && !stop_flag_.load()) {
+            size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(buf.size()), content_len - received));
+            ssize_t n = ::recv(cfd, buf.data(), want, 0);
+            if (n <= 0) break;
+            if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+                received = -1;
+                break;
+            }
+            received += n;
+        }
+        std::fclose(fp);
+        if (received != content_len) {
+            std::remove(tmp_path.c_str());
+            set_status_msg("图片上传中断，请重试");
+            send_http(cfd, 400, "Bad Request", "application/json", "{\"ok\":false,\"err\":\"上传中断\"}");
+            return;
+        }
+        std::remove(out_path.c_str());
+        std::rename(tmp_path.c_str(), out_path.c_str());
+        set_status_msg("已导入背景图: " + safe_base + ext, true);
+        send_http(cfd, 200, "OK", "application/json", "{\"ok\":true}");
         return;
     }
 

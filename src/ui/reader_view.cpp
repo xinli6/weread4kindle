@@ -4,6 +4,7 @@
 #include "render/qrcode.hpp"
 #include "render/image.hpp"
 #include "render/pdf_writer.hpp"
+#include "render/builtin_bg_assets.inc"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -984,10 +985,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         }
         if (ev.type == EventType::Tap) {
             if (ev.y < top) { panel_ = PanelMode::None; dirty_ = true; return ReaderAction::None; }
-            // Header: [‹ 返回排版] | 阅读背景 | [完成]
+            // Header: [‹ 返回排版] | 阅读背景 | [Wi-Fi 传图] [完成]
             if (ev.y < top + 84) {
-                if (ev.x < 300) { panel_ = PanelMode::Typography; dirty_ = true; }
-                else if (ev.x > W - 200) { panel_ = PanelMode::None; dirty_ = true; }
+                if (ev.x < 260) { panel_ = PanelMode::Typography; dirty_ = true; }
+                else if (ev.x >= W - 340 && ev.x < W - 150) { open_bg_wifi_upload(); }
+                else if (ev.x >= W - 150) { panel_ = PanelMode::None; dirty_ = true; }
                 return ReaderAction::None;
             }
             // Row 1: 4 solid background shade pills (y: top+96 .. top+184)
@@ -1104,9 +1106,11 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                 if (ev.x < 240 && cur_chapter_pos_ > 0) {
                     load_chapter(cur_chapter_pos_ - 1, false);
                     update_sync_position();
+                    turns_since_full_ = cfg_.full_refresh_every;
                 } else if (ev.x > W - 240 && cur_chapter_pos_ + 1 < static_cast<int>(chapters_.size())) {
                     load_chapter(cur_chapter_pos_ + 1, false);
                     update_sync_position();
+                    turns_since_full_ = cfg_.full_refresh_every;
                 }
                 return ReaderAction::None;
             }
@@ -2301,9 +2305,14 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_dict_popup(canvas);
     }
 
-    bool do_full = force_full_refresh || (has_images && panel_ == PanelMode::None) ||
-                   (turns_since_full_ >= cfg_.full_refresh_every);
+    int full_every = cfg_.full_refresh_every;
+    if (!cfg_.dark_mode && (!cfg_.bg_image.empty() || cfg_.bg_gray < 255)) {
+        full_every = std::min(full_every, 3);
+    }
+    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_);
+    bool do_full = force_full_refresh || img_transition || (turns_since_full_ >= full_every);
     if (do_full) turns_since_full_ = 0;
+    if (panel_ == PanelMode::None) prev_page_had_images_ = has_images;
 
     if (cfg_.dark_mode) {
         invert_canvas(canvas);
@@ -2590,13 +2599,29 @@ void ReaderView::load_bg_options() {
         }
     };
 
-    // 1. Built-in bundled backgrounds (Kindle KUAL extension path + simulator fallback)
-    scan_bg_dir("/mnt/us/extensions/weread4kindle/data/bg");
-    if (bg_options_.size() <= 1) {
-        scan_bg_dir("kual/weread4kindle/data/bg");
+    // Ensure the 4 built-in E-Ink reading backgrounds are always materialized on disk
+    // (works even when upgraded via OTA from an older version that didn't unpack data/bg/)
+    {
+        std::string user_bg_dir = cfg_.data_dir + "/bg";
+        ::mkdir(cfg_.data_dir.c_str(), 0755);
+        ::mkdir(user_bg_dir.c_str(), 0755);
+        for (const auto& asset : kBuiltinBgAssets) {
+            std::string dst = user_bg_dir + "/" + asset.filename;
+            struct stat st{};
+            if (::stat(dst.c_str(), &st) != 0 || st.st_size == 0) {
+                std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+                if (ofs.is_open()) {
+                    ofs.write(reinterpret_cast<const char*>(asset.data),
+                              static_cast<std::streamsize>(asset.len));
+                }
+            }
+        }
     }
-    // 2. User custom backgrounds in weread4kindle/bg/
+
+    // 1. User & materialized built-in backgrounds in weread4kindle/bg/
     scan_bg_dir(cfg_.data_dir + "/bg");
+    // 2. Also scan KUAL extension data/bg if any extra files exist there
+    scan_bg_dir("/mnt/us/extensions/weread4kindle/data/bg");
 }
 
 std::string ReaderView::current_bg_display_name() const {
@@ -2689,12 +2714,17 @@ void ReaderView::render_bg_panel(Canvas& canvas) {
     canvas.fill_rect(0, top, W, H - top, 255);
     canvas.fill_rect(0, top, W, 2, 0);
 
-    // Header
-    font_.draw_text(canvas, 48, top + 56, "‹ 返回排版", 26, 40);
+    // Header: [‹ 返回排版] | 阅读背景 | [Wi-Fi 传图] | [完成]
+    font_.draw_text(canvas, 44, top + 56, "‹ 返回排版", 26, 40);
     int tw = font_.measure_width("阅读背景", 30);
-    font_.draw_text(canvas, (W - tw) / 2, top + 56, "阅读背景", 30, 0, true);
+    font_.draw_text(canvas, (W - tw) / 2 - 48, top + 56, "阅读背景", 30, 0, true);
+    int wbx = W - 332;
+    canvas.fill_rect(wbx, top + 20, 174, 48, 242);
+    canvas.stroke_rect(wbx, top + 20, 174, 48, 2, 0);
+    int wbw = font_.measure_width("Wi-Fi 传图", 22);
+    font_.draw_text(canvas, wbx + (174 - wbw) / 2, top + 52, "Wi-Fi 传图", 22, 0, true);
     int cw = font_.measure_width("完成", 26);
-    font_.draw_text(canvas, W - 48 - cw, top + 56, "完成", 26, 0);
+    font_.draw_text(canvas, W - 44 - cw, top + 56, "完成", 26, 0);
     canvas.draw_hline(40, top + 84, W - 80, 200);
 
     // Row 1: 4 solid background shade pills
@@ -4945,10 +4975,22 @@ void ReaderView::open_dict_manager() {
 }
 
 void ReaderView::open_dict_wifi_upload() {
+    wifi_bg_mode_ = false;
     if (!dict_wifi_) {
         dict_wifi_ = std::make_unique<DictWifiServer>(dict_, cfg_);
     }
-    dict_wifi_->start(8088);
+    dict_wifi_->start(8088, false);
+    last_wifi_rev_ = dict_wifi_->status().revision;
+    panel_ = PanelMode::DictWifiUpload;
+    dirty_ = true;
+}
+
+void ReaderView::open_bg_wifi_upload() {
+    wifi_bg_mode_ = true;
+    if (!dict_wifi_) {
+        dict_wifi_ = std::make_unique<DictWifiServer>(dict_, cfg_);
+    }
+    dict_wifi_->start(8088, true);
     last_wifi_rev_ = dict_wifi_->status().revision;
     panel_ = PanelMode::DictWifiUpload;
     dirty_ = true;
@@ -4956,6 +4998,14 @@ void ReaderView::open_dict_wifi_upload() {
 
 void ReaderView::close_dict_wifi_upload() {
     if (dict_wifi_) dict_wifi_->stop();
+    if (wifi_bg_mode_) {
+        wifi_bg_mode_ = false;
+        load_bg_options();
+        bg_page_ = 0;
+        panel_ = PanelMode::BgPicker;
+        dirty_ = true;
+        return;
+    }
     dict_.reload_local_dicts();
     dict_local_items_ = dict_.list_local_dicts();
     dict_catalog_ = dict_.list_catalog();
@@ -5134,7 +5184,7 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     canvas.clear(255);
 
     // Top bar
-    font_.draw_text(canvas, 48, 72, "Wi-Fi 传词典", 38, 0, true);
+    font_.draw_text(canvas, 48, 72, wifi_bg_mode_ ? "Wi-Fi 传背景图" : "Wi-Fi 传词典", 38, 0, true);
     int bx = W - 228;
     canvas.stroke_rect(bx, 30, 184, 54, 2, 0);
     int bw = font_.measure_width("停止并返回", 25);
@@ -5167,14 +5217,21 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     font_.draw_text(canvas, 72, gy, "使用步骤：", 28, 0, true);
     font_.draw_text_clipped(canvas, 72, gy + 50, W - 144, "1. 确保手机或电脑与 Kindle 连接同一个 Wi-Fi 网络", 26, 40);
     font_.draw_text_clipped(canvas, 72, gy + 96, W - 144, "2. 手机扫码，或在浏览器地址栏输入上方网址", 26, 40);
-    font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 上传任意 StarDict 词典 .zip 包（或直接粘贴网盘/NAS直链）", 26, 40);
-    font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传后 Kindle 自动流式解压到 dict 目录，立即生效", 26, 40);
+    if (wifi_bg_mode_) {
+        font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 从手机相册或电脑选择 JPG / PNG 图片上传（支持多选）", 26, 40);
+        font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传完成后点「停止并返回」即可在阅读背景中选用", 26, 40);
+    } else {
+        font_.draw_text_clipped(canvas, 72, gy + 142, W - 144, "3. 上传任意 StarDict 词典 .zip 包（或直接粘贴网盘/NAS直链）", 26, 40);
+        font_.draw_text_clipped(canvas, 72, gy + 188, W - 144, "4. 上传后 Kindle 自动流式解压到 dict 目录，立即生效", 26, 40);
+    }
 
     // Live status card
     int sy = 960;
     canvas.fill_rect(64, sy, W - 128, 160, 248);
     canvas.stroke_rect(64, sy, W - 128, 160, 2, 120);
-    std::string st_hdr = "当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 本词典）";
+    std::string st_hdr = wifi_bg_mode_
+        ? ("当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 张背景图）")
+        : ("当前状态（本次已导入 " + std::to_string(ws.imported_count) + " 本词典）");
     font_.draw_text(canvas, 92, sy + 52, st_hdr, 26, 70, true);
     font_.draw_text_clipped(canvas, 92, sy + 112, W - 184,
                             ws.message.empty() ? "等待手机或电脑连接上传..." : ws.message, 30, 0, true);
@@ -5182,7 +5239,10 @@ void ReaderView::render_dict_wifi_upload(Canvas& canvas) {
     // Bottom hint
     canvas.draw_hline(0, H - 84, W, 180);
     font_.draw_text_clipped(canvas, 48, H - 32, W - 96,
-                            "提示：传词典期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」关闭服务。", 23, 90);
+                            wifi_bg_mode_
+                                ? "提示：传图期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」选用新背景。"
+                                : "提示：传词典期间请保持 Kindle 亮屏；完成后点击右上角「停止并返回」关闭服务。",
+                            23, 90);
 }
 
 } // namespace wr
