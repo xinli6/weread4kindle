@@ -2186,6 +2186,31 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
     if (!error_msg_.empty()) {
         font_.draw_text_clipped(canvas, cfg_.margin_x, 220, W - cfg_.margin_x * 2, error_msg_, 30, 30);
     } else if (!pages_.empty()) {
+        // If any block image on this page was uncached during load_chapter() (so Paginator used
+        // the 520px fallback box), fetch & probe its exact dimensions now and tighten layout once.
+        {
+            bool probed_any = false;
+            const auto& cur_imgs = pages_[static_cast<size_t>(cur_page_)].images;
+            for (const auto& img : cur_imgs) {
+                if (img.is_inline || img.url.empty() || img.url == "__book_cover__") continue;
+                for (auto& blk : cur_blocks_) {
+                    if (blk.kind == ContentBlock::Kind::Image && blk.image_url == img.url &&
+                        (blk.orig_w <= 0 || blk.orig_h <= 0)) {
+                        std::string p;
+                        int iw = 0, ih = 0;
+                        if (api_.fetch_image(book_.book_id, img.url, p) && probe_image_size(p, iw, ih) &&
+                            iw > 0 && ih > 0) {
+                            blk.orig_w = iw;
+                            blk.orig_h = ih;
+                            probed_any = true;
+                        }
+                    }
+                }
+            }
+            if (probed_any) {
+                repaginate_current();
+            }
+        }
         const PageLayout& pg = pages_[static_cast<size_t>(cur_page_)];
         for (const auto& img : pg.images) {
             std::string img_path;

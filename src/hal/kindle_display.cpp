@@ -272,15 +272,6 @@ public:
             }
         };
 
-        // Hardware-universal deep clear on FullFlash: a quick ~90ms inverted DU polarity-flip pass
-        // neutralizes stuck ink capsules across all Kindle EPDCs (Voyage i.MX6SL + KT6/PW5/Scribe MTK),
-        // followed immediately by the crisp GC16 full render.
-        if (mode == RefreshMode::FullFlash && r.w == width_ && r.h == height_) {
-            blit_to_fb(true);
-            uint32_t pre_marker = send_epdc_update(r, RefreshMode::FastPartial, WAVEFORM_MODE_DU);
-            if (pre_marker != 0) wait_marker(pre_marker);
-        }
-
         blit_to_fb(false);
         send_epdc_update(r, mode);
     }
@@ -361,11 +352,8 @@ public:
 private:
     void wait_marker(uint32_t marker) {
         if (marker == 0) return;
-        if (ioctl_variant_ == 5 || ioctl_variant_ == 4 || ioctl_variant_ == 3) {
-            // MTK / Zelda / Rex use mxcfb_update_marker_data (8-byte struct)
-            mxcfb_update_marker_data md{marker, 0};
-            if (::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2, &md) == 0) return;
-        }
+        mxcfb_update_marker_data md{marker, 0};
+        if (::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2, &md) == 0) return;
         ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &marker);
     }
 

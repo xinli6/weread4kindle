@@ -514,8 +514,8 @@ std::vector<PageLayout> Paginator::paginate_blocks(const std::string& chapter_ti
             if (blk.orig_w > 0 && blk.orig_h > 0) {
                 double sc = std::min(static_cast<double>(content_w) / blk.orig_w,
                                      static_cast<double>(max_img_h) / blk.orig_h);
-                if (sc > 2.0) sc = 2.0;
-                est_h = std::max(80, static_cast<int>(std::round(blk.orig_h * sc)));
+                if (sc > 1.0) sc = 1.0; // Match load_eink_image(allow_upscale=false) 1:1 to avoid blank vertical gaps
+                est_h = std::max(40, static_cast<int>(std::round(blk.orig_h * sc)));
             }
             if (y + est_h > max_y && (!cur_page.lines.empty() || !cur_page.images.empty())) {
                 // If this is the hero image right under the chapter title on page 1, scale it to fit remaining height
