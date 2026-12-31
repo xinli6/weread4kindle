@@ -3140,7 +3140,32 @@ void ReaderView::render_toc_overlay(Canvas& canvas) {
                     y_cur += 48;
                 }
                 if (!n.thought.empty()) {
-                    font_.draw_text_clipped(canvas, 56, y_cur + 10, W - 112, "想法：" + n.thought, 30, 0, true);
+                    std::string th = "想法：" + n.thought;
+                    int th_max_w = W - 112;
+                    size_t pos = 0;
+                    int th_y = y_cur + 6;
+                    for (int ln = 0; ln < 2 && pos < th.size(); ++ln) {
+                        size_t ls = pos;
+                        int cw = 0;
+                        while (pos < th.size()) {
+                            size_t prev = pos;
+                            uint32_t cp = utf8_next(th, pos);
+                            if (cp == 0) break;
+                            if (cp == '\n') break;
+                            if (cp == '\r') continue;
+                            int adv = font_.get_glyph(cp, 28, true).advance_x;
+                            if (cw + adv > th_max_w && prev > ls) { pos = prev; break; }
+                            cw += adv;
+                        }
+                        std::string seg = th.substr(ls, pos - ls);
+                        while (!seg.empty() && (seg.back() == '\n' || seg.back() == '\r')) seg.pop_back();
+                        if (ln == 1 && pos < th.size()) {
+                            font_.draw_text_clipped(canvas, 56, th_y, th_max_w, seg + "…", 28, 0, true);
+                        } else {
+                            font_.draw_text(canvas, 56, th_y, seg, 28, 0, true);
+                        }
+                        th_y += 38;
+                    }
                 }
                 canvas.draw_hline(56, top + 194, W - 112, 200);
             }
@@ -4275,19 +4300,24 @@ void ReaderView::render_note_detail_panel(Canvas& canvas) {
                 uint32_t cp = utf8_next(text, pos);
                 if (cp == 0) break;
                 if (cp == '\n') break;
-                int adv = font_.get_glyph(cp, px).advance_x;
+                if (cp == '\r') continue;
+                int adv = font_.get_glyph(cp, px, bold).advance_x;
                 if (cur_w + adv > max_w && prev > line_start) { pos = prev; break; }
                 cur_w += adv;
             }
             std::string seg = text.substr(line_start, pos - line_start);
             while (!seg.empty() && (seg.back() == '\n' || seg.back() == '\r')) seg.pop_back();
-            if (ln == max_lines - 1 && pos < text.size()) seg += "…";
-            font_.draw_text_clipped(canvas, x, y, max_w, seg, px, color, bold);
+            if (ln == max_lines - 1 && pos < text.size()) {
+                font_.draw_text_clipped(canvas, x, y, max_w, seg + "…", px, color, bold);
+            } else {
+                font_.draw_text(canvas, x, y, seg, px, color, bold);
+            }
             y += line_h;
         }
         return y;
     };
 
+    int bar_y = cy + ch - 92;
     int y = cy + 124;
     if (!n.mark_text.empty()) {
         int q_top = y - 28;
@@ -4300,11 +4330,11 @@ void ReaderView::render_note_detail_panel(Canvas& canvas) {
     if (!n.thought.empty()) {
         canvas.draw_hline(cx + 32, y - 16, cw - 64, 210);
         y += 22;
-        draw_wrapped(cx + 32, y, cw - 64, n.thought, 32, 48, 0, true, 6);
+        int avail_lines = std::max(4, (bar_y - 16 - y) / 48);
+        draw_wrapped(cx + 32, y, cw - 64, n.thought, 32, 48, 0, true, avail_lines);
     }
 
     // Bottom action bar
-    int bar_y = cy + ch - 92;
     canvas.draw_hline(cx, bar_y, cw, 0);
     bool can_delete = !n.bookmark_id.empty();
     int cols = can_delete ? 3 : 2;
