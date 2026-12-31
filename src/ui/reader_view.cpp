@@ -2305,12 +2305,9 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_dict_popup(canvas);
     }
 
-    int full_every = cfg_.full_refresh_every;
-    if (!cfg_.dark_mode && (!cfg_.bg_image.empty() || cfg_.bg_gray < 255)) {
-        full_every = std::min(full_every, 3);
-    }
-    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_);
-    bool do_full = force_full_refresh || img_transition || (turns_since_full_ >= full_every);
+    bool custom_bg = !cfg_.dark_mode && (!cfg_.bg_image.empty() || cfg_.bg_gray < 255);
+    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_ || custom_bg);
+    bool do_full = force_full_refresh || img_transition || (turns_since_full_ >= cfg_.full_refresh_every);
     if (do_full) turns_since_full_ = 0;
     if (panel_ == PanelMode::None) prev_page_had_images_ = has_images;
 
@@ -2650,14 +2647,28 @@ void ReaderView::ensure_bg_image_loaded(int W, int H) {
     }
     GrayImage gi;
     if (load_eink_image(cfg_.bg_image, W, H, gi, ImageFitMode::Cover)) {
-        // Gently soften dark custom photos so black body text always remains crisp & legible
+        // Analyze tonal range so both ultra-pale built-in stationery and dark user photos
+        // render with crisp, clearly visible 16-level E-Ink contrast while keeping black text sharp.
         uint8_t min_p = 255;
-        for (size_t i = 0; i < gi.pixels.size(); i += 17) {
+        for (size_t i = 0; i < gi.pixels.size(); i += 13) {
             if (gi.pixels[i] < min_p) min_p = gi.pixels[i];
         }
-        if (min_p < 160) {
+        if (min_p >= 185 && min_p < 250) {
+            // Very pale stationery (e.g. built-in Xuan paper / ink wash): preserve pure white (>=250)
+            // and deepen the faint ink strokes into [115..238] so they are clearly visible on 16-level E-Ink!
+            int span = std::max(1, 250 - static_cast<int>(min_p));
             for (uint8_t& p : gi.pixels) {
-                p = static_cast<uint8_t>(192 + (static_cast<int>(p) * 63) / 255);
+                if (p >= 250) {
+                    p = 255;
+                } else {
+                    int t = (static_cast<int>(p) - static_cast<int>(min_p)) * 123 / span;
+                    p = static_cast<uint8_t>(std::clamp(115 + t, 115, 238));
+                }
+            }
+        } else if (min_p < 140) {
+            // Dark user-uploaded photo: lift gently into [155..255] so artwork stays clear & text stays legible
+            for (uint8_t& p : gi.pixels) {
+                p = static_cast<uint8_t>(155 + (static_cast<int>(p) * 100) / 255);
             }
         }
         bg_img_cache_ = std::move(gi);
