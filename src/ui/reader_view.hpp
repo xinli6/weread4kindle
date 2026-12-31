@@ -135,6 +135,7 @@ private:
     int find_overlapping_note_idx() const;
     void draw_page_highlights_and_selection(Canvas& canvas, bool for_drag_only = false);
     void invert_active_selection(Canvas& canvas) const;
+    void draw_selection_handles(Canvas& canvas) const;
     void draw_selection_menu(Canvas& canvas);
     void render_note_detail_panel(Canvas& canvas);
     Rect selection_menu_rect() const;

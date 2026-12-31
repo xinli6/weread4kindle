@@ -73,6 +73,7 @@ bool ReaderView::open_book(const BookItem& book) {
     sel_dragging_ = false;
     sel_menu_open_ = false;
     sel_fast_drag_dirty_ = false;
+    input_.set_direct_drag_mode(false);
     sel_anchor_ = -1;
     sel_end_ = -1;
     sel_prev_end_ = -1;
@@ -1567,8 +1568,55 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
         return ReaderAction::None;
     }
 
-    // ---- 6. Normal Reading Mode (with Native-Grade Long-Press & Drag Highlighting!) ----
+    // ---- 6. Normal Reading Mode (with Native-Grade Long-Press & Drag-Handle Highlighting!) ----
     if (sel_active_) {
+        // Grabbing either start or end handle while selection menu is open immediately enters live drag!
+        if ((ev.type == EventType::DragStart || ev.type == EventType::LongPress) &&
+            sel_menu_open_ && !page_chars_.empty() && sel_anchor_ >= 0 && sel_end_ >= 0) {
+            int n_chars = static_cast<int>(page_chars_.size());
+            int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, n_chars - 1);
+            int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, n_chars - 1);
+            const auto& b0 = page_chars_[static_cast<size_t>(lo)];
+            const auto& b1 = page_chars_[static_cast<size_t>(hi)];
+
+            // Start handle center: (b0.x0, b0.y_top - 16); End handle center: (b1.x1, b1.y_base + 20)
+            int d_start = std::abs(ev.x - b0.x0) + std::abs(ev.y - (b0.y_top - 16));
+            int d_end   = std::abs(ev.x - b1.x1) + std::abs(ev.y - (b1.y_base + 20));
+            constexpr int kHandleGrabRadius = 110; // Generous Manhattan radius for fingers on E-Ink
+
+            if (std::min(d_start, d_end) <= kHandleGrabRadius) {
+                if (d_start <= d_end) {
+                    // Dragging start handle: keep hi fixed as anchor, move lo!
+                    sel_anchor_ = hi;
+                    sel_end_ = lo;
+                } else {
+                    // Dragging end handle: keep lo fixed as anchor, move hi!
+                    sel_anchor_ = lo;
+                    sel_end_ = hi;
+                }
+                sel_prev_end_ = sel_end_;
+                sel_dragging_ = true;
+                sel_has_moved_ = true;
+                sel_menu_open_ = false;
+                input_.set_direct_drag_mode(false);
+                // Full redraw once to hide the popup menu cleanly, then fast DU drag updates follow
+                dirty_ = true;
+                return ReaderAction::None;
+            }
+            // Dragged elsewhere on text -> start a brand-new selection smoothly
+            int idx = hit_test_char(ev.x, ev.y);
+            if (idx >= 0) {
+                sel_anchor_ = idx;
+                sel_end_ = idx;
+                sel_prev_end_ = idx;
+                sel_dragging_ = true;
+                sel_has_moved_ = true;
+                sel_menu_open_ = false;
+                input_.set_direct_drag_mode(false);
+                dirty_ = true;
+                return ReaderAction::None;
+            }
+        }
         if (ev.type == EventType::DragMove && sel_dragging_) {
             if (!sel_has_moved_) {
                 if (std::abs(ev.x - sel_press_x_) > 24 || std::abs(ev.y - sel_press_y_) > 24) {
@@ -1594,6 +1642,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             sel_has_moved_ = false;
             sel_menu_open_ = true;
             sel_fast_drag_dirty_ = false;
+            input_.set_direct_drag_mode(true);
             dirty_ = true;
             return ReaderAction::None;
         }
@@ -1666,24 +1715,28 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
                     }
                     sel_active_ = false;
                     sel_menu_open_ = false;
+                    input_.set_direct_drag_mode(false);
                     dirty_ = true;
                     return ReaderAction::None;
                 } else if (col == 1 && !sel_txt.empty()) {
                     // [写想法]
                     sel_active_ = false;
                     sel_menu_open_ = false;
+                    input_.set_direct_drag_mode(false);
                     open_write_thought(sel_txt, ch_start, ch_end);
                     return ReaderAction::None;
                 } else if (col == 2 && !sel_txt.empty()) {
                     // [查词]: local StarDict (0 RAM binary search) + online fallback!
                     sel_active_ = false;
                     sel_menu_open_ = false;
+                    input_.set_direct_drag_mode(false);
                     open_dict_lookup(sel_txt);
                     return ReaderAction::None;
                 } else if (col == 3 && !sel_txt.empty()) {
                     // [搜本书]: instant search selected word/phrase across the whole book!
                     sel_active_ = false;
                     sel_menu_open_ = false;
+                    input_.set_direct_drag_mode(false);
                     open_book_search();
                     bs_query_ = sel_txt;
                     run_book_search(true);
@@ -1694,6 +1747,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             sel_active_ = false;
             sel_dragging_ = false;
             sel_menu_open_ = false;
+            input_.set_direct_drag_mode(false);
             dirty_ = true;
             return ReaderAction::None;
         }
@@ -1702,6 +1756,7 @@ ReaderAction ReaderView::handle_event(const InputEvent& ev) {
             sel_active_ = false;
             sel_dragging_ = false;
             sel_menu_open_ = false;
+            input_.set_direct_drag_mode(false);
             dirty_ = true;
         }
         return ReaderAction::None;
@@ -2002,10 +2057,10 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                                 0, static_cast<int>(page_chars_.size()) - 1);
             int hi = std::clamp(std::max({sel_anchor_, sel_end_, sel_prev_end_ >= 0 ? sel_prev_end_ : sel_end_}),
                                 0, static_cast<int>(page_chars_.size()) - 1);
-            int y_min = std::max(70, page_chars_[static_cast<size_t>(lo)].y_top - 10);
-            int y_max = std::min(canvas.height() - 64, page_chars_[static_cast<size_t>(hi)].y_base + 18);
-            Rect dirty_r{cfg_.margin_x - 8, y_min,
-                         std::max(1, canvas.width() - (cfg_.margin_x - 8) * 2),
+            int y_min = std::max(64, page_chars_[static_cast<size_t>(lo)].y_top - 34);
+            int y_max = std::min(canvas.height() - 60, page_chars_[static_cast<size_t>(hi)].y_base + 38);
+            Rect dirty_r{std::max(0, cfg_.margin_x - 20), y_min,
+                         std::max(1, canvas.width() - std::max(0, cfg_.margin_x - 20) * 2),
                          std::max(1, y_max - y_min)};
             // Repaint ONLY the affected lines cleanly into canvas and push via FastPartial (DU/A2)
             fill_reading_bg_rect(canvas, dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h);
@@ -2018,6 +2073,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
                 font_.draw_text(canvas, line.x_offset, line.y_baseline, line.text, line.font_size, 0, line.is_heading);
             }
             invert_active_selection(canvas);
+            draw_selection_handles(canvas);
             if (cfg_.dark_mode) {
                 invert_canvas_rect(canvas, dirty_r.x, dirty_r.y, dirty_r.w, dirty_r.h);
             }
@@ -2250,6 +2306,7 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         }
         if (sel_active_) {
             invert_active_selection(canvas);
+            draw_selection_handles(canvas);
         }
         if (sel_active_ && sel_menu_open_) {
             draw_selection_menu(canvas);
@@ -4256,6 +4313,40 @@ void ReaderView::invert_active_selection(Canvas& canvas) const {
         }
     }
     flush_run();
+}
+
+void ReaderView::draw_selection_handles(Canvas& canvas) const {
+    if (!sel_active_ || sel_anchor_ < 0 || sel_end_ < 0 || page_chars_.empty()) return;
+    int n = static_cast<int>(page_chars_.size());
+    int lo = std::clamp(std::min(sel_anchor_, sel_end_), 0, n - 1);
+    int hi = std::clamp(std::max(sel_anchor_, sel_end_), 0, n - 1);
+    const auto& b0 = page_chars_[static_cast<size_t>(lo)];
+    const auto& b1 = page_chars_[static_cast<size_t>(hi)];
+
+    auto draw_dot = [&](int cx, int cy, int r) {
+        const int r_halo = r + 2;
+        for (int dy = -r_halo; dy <= r_halo; ++dy) {
+            for (int dx = -r_halo; dx <= r_halo; ++dx) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 <= r * r) canvas.set_pixel(cx + dx, cy + dy, 0);
+                else if (d2 <= r_halo * r_halo) canvas.set_pixel(cx + dx, cy + dy, 255);
+            }
+        }
+    };
+
+    // Start handle: left vertical bar + top-left lollipop knob (never collides with end handle even on 1 char!)
+    int sx = b0.x0;
+    int sy_top = b0.y_top - 4;
+    int sy_bot = b0.y_base + 8;
+    canvas.fill_rect(sx - 2, sy_top - 12, 4, (sy_bot - sy_top) + 12, 0);
+    draw_dot(sx, sy_top - 14, 11);
+
+    // End handle: right vertical bar + bottom-right lollipop knob
+    int ex = b1.x1;
+    int ey_top = b1.y_top - 4;
+    int ey_bot = b1.y_base + 8;
+    canvas.fill_rect(ex - 2, ey_top, 4, (ey_bot - ey_top) + 12, 0);
+    draw_dot(ex, ey_bot + 14, 11);
 }
 
 void ReaderView::render_note_detail_panel(Canvas& canvas) {

@@ -282,6 +282,10 @@ public:
         return {};
     }
 
+    void set_direct_drag_mode(bool enabled) override {
+        direct_drag_mode_ = enabled;
+    }
+
 private:
     void start_powerd_monitor() {
         int fds[2];
@@ -414,6 +418,14 @@ private:
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && dev.is_touch && touch_active_ && touch_started_) {
             if (!long_press_active_ && !moved_too_far_) {
+                if (direct_drag_mode_ &&
+                    (std::abs(cur_x_ - start_x_) > 16 || std::abs(cur_y_ - start_y_) > 16)) {
+                    long_press_active_ = true;
+                    last_drag_emit_ms_ = now_ms();
+                    last_drag_x_ = cur_x_;
+                    last_drag_y_ = cur_y_;
+                    return {EventType::DragStart, start_x_, start_y_};
+                }
                 if (std::abs(cur_x_ - start_x_) > 36 || std::abs(cur_y_ - start_y_) > 36) {
                     moved_too_far_ = true;
                 } else if (now_ms() - touch_down_ms_ >= 360) {
@@ -473,6 +485,7 @@ private:
     bool touch_started_ = false;
     bool long_press_active_ = false;
     bool moved_too_far_ = false;
+    bool direct_drag_mode_ = false;
     int64_t touch_down_ms_ = 0;
     int64_t last_drag_emit_ms_ = 0;
     int last_drag_x_ = 0, last_drag_y_ = 0;
