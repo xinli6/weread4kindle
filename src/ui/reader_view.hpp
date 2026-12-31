@@ -263,7 +263,6 @@ private:
     int th_start_off_ = 0;
     int th_end_off_ = 0;
     int turns_since_full_ = 0;
-    bool prev_page_had_images_ = false;
     bool dirty_ = true;
     bool footer_dirty_ = false;
     std::string error_msg_;

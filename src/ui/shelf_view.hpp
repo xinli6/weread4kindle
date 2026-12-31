@@ -57,6 +57,7 @@ private:
     std::string status_msg_;
     bool dirty_ = true;
     bool partial_refresh_next_ = false;
+    bool allow_mp_net_refresh_ = false;
 
     // Live background download status tracking on Shelf
     int last_dl_done_ = -1;

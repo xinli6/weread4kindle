@@ -3,7 +3,6 @@
 
 #ifdef TARGET_KINDLE
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,7 +133,6 @@ constexpr uint32_t WAVEFORM_MODE_AUTO = 257;
 constexpr uint32_t UPDATE_MODE_PARTIAL = 0;
 constexpr uint32_t UPDATE_MODE_FULL    = 1;
 constexpr int TEMP_USE_AMBIENT         = 0x1000;
-constexpr unsigned int EPDC_FLAG_ENABLE_INVERSION = 0x01;
 
 int read_int_file(const char* path) {
     std::ifstream ifs(path);
@@ -232,12 +230,6 @@ public:
     void present(const uint8_t* gray_buf, RefreshMode mode, const Rect* dirty) override {
         if (!fb_mem_ || !gray_buf) return;
 
-        // Wait for any previous full-flash update BEFORE touching fb_mem_ so EPDC never reads torn frames
-        if (last_full_marker_ != 0) {
-            wait_marker(last_full_marker_);
-            last_full_marker_ = 0;
-        }
-
         Rect r = dirty ? *dirty : Rect{0, 0, width_, height_};
         if (r.x < 0) { r.w += r.x; r.x = 0; }
         if (r.y < 0) { r.h += r.y; r.y = 0; }
@@ -245,50 +237,30 @@ public:
         if (r.y + r.h > height_) r.h = height_ - r.y;
         if (r.w <= 0 || r.h <= 0) return;
 
-        auto blit_to_fb = [&](bool invert_polarity) {
-            const bool eff_inv = inverted_ ^ invert_polarity;
-            size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
-            for (int y = r.y; y < r.y + r.h; ++y) {
-                const uint8_t* src = gray_buf + static_cast<size_t>(y) * width_ + r.x;
-                uint8_t* dst = fb_mem_ + y_base + static_cast<size_t>(y) * stride_;
-                if (bpp_ == 8) {
-                    uint8_t* d = dst + r.x;
-                    if (eff_inv) {
-                        for (int x = 0; x < r.w; ++x) d[x] = static_cast<uint8_t>(255 - src[x]);
-                    } else {
-                        std::memcpy(d, src, static_cast<size_t>(r.w));
-                    }
-                } else if (bpp_ == 32) {
-                    uint32_t* d = reinterpret_cast<uint32_t*>(dst) + r.x;
-                    for (int x = 0; x < r.w; ++x) {
-                        uint8_t g = eff_inv ? static_cast<uint8_t>(255 - src[x]) : src[x];
-                        d[x] = 0xFF000000u | (uint32_t(g) << 16) | (uint32_t(g) << 8) | g;
-                    }
-                } else if (bpp_ == 16) {
-                    uint16_t* d = reinterpret_cast<uint16_t*>(dst) + r.x;
-                    for (int x = 0; x < r.w; ++x) {
-                        uint8_t g = eff_inv ? static_cast<uint8_t>(255 - src[x]) : src[x];
-                        d[x] = static_cast<uint16_t>(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
-                    }
+        // Blit 8-bit grayscale canvas into /dev/fb0 (respecting current yoffset)
+        size_t y_base = static_cast<size_t>(vinfo_.yoffset) * stride_;
+        for (int y = r.y; y < r.y + r.h; ++y) {
+            const uint8_t* src = gray_buf + static_cast<size_t>(y) * width_ + r.x;
+            uint8_t* dst = fb_mem_ + y_base + static_cast<size_t>(y) * stride_;
+            if (bpp_ == 8) {
+                uint8_t* d = dst + r.x;
+                if (inverted_) {
+                    for (int x = 0; x < r.w; ++x) d[x] = static_cast<uint8_t>(255 - src[x]);
+                } else {
+                    std::memcpy(d, src, static_cast<size_t>(r.w));
                 }
-            }
-        };
-
-        // Write final gray_buf into /dev/fb0 ONCE (never mutating fb_mem_ mid-DMA -> zero tearing!).
-        blit_to_fb(false);
-
-        // On full-screen FullFlash, send a hardware-inverted DU polarity-clear pass using
-        // EPDC_FLAG_ENABLE_INVERSION (reads the exact same fb_mem_!), wait for it to finish,
-        // then send the crisp GC16 full render.
-        if (mode == RefreshMode::FullFlash && r.w == width_ && r.h == height_) {
-            auto t0 = std::chrono::steady_clock::now();
-            uint32_t pre_marker = send_epdc_update(r, RefreshMode::FullFlash, WAVEFORM_MODE_DU,
-                                                   EPDC_FLAG_ENABLE_INVERSION);
-            if (pre_marker != 0) wait_marker(pre_marker);
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            if (elapsed_ms < 60) {
-                ::usleep(180000);
+            } else if (bpp_ == 32) {
+                uint32_t* d = reinterpret_cast<uint32_t*>(dst) + r.x;
+                for (int x = 0; x < r.w; ++x) {
+                    uint8_t g = inverted_ ? static_cast<uint8_t>(255 - src[x]) : src[x];
+                    d[x] = 0xFF000000u | (uint32_t(g) << 16) | (uint32_t(g) << 8) | g;
+                }
+            } else if (bpp_ == 16) {
+                uint16_t* d = reinterpret_cast<uint16_t*>(dst) + r.x;
+                for (int x = 0; x < r.w; ++x) {
+                    uint8_t g = inverted_ ? static_cast<uint8_t>(255 - src[x]) : src[x];
+                    d[x] = static_cast<uint16_t>(((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3));
+                }
             }
         }
 
@@ -371,13 +343,21 @@ public:
 private:
     void wait_marker(uint32_t marker) {
         if (marker == 0) return;
-        mxcfb_update_marker_data md{marker, 0};
-        if (::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2, &md) == 0) return;
+        if (ioctl_variant_ == 5 || ioctl_variant_ == 4 || ioctl_variant_ == 3) {
+            // MTK / Zelda / Rex use mxcfb_update_marker_data (8-byte struct)
+            mxcfb_update_marker_data md{marker, 0};
+            if (::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V2, &md) == 0) return;
+        }
         ::ioctl(fb_fd_, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &marker);
     }
 
-    uint32_t send_epdc_update(const Rect& r, RefreshMode mode,
-                              uint32_t override_wf = 0, unsigned int flags = 0) {
+    void send_epdc_update(const Rect& r, RefreshMode mode) {
+        // Wait for any previous full-flash update to finish so EPDC never drops/blanks the next frame
+        if (last_full_marker_ != 0) {
+            wait_marker(last_full_marker_);
+            last_full_marker_ = 0;
+        }
+
         uint32_t wf = WAVEFORM_MODE_AUTO;
         uint32_t um = UPDATE_MODE_PARTIAL;
         switch (mode) {
@@ -394,10 +374,9 @@ private:
                 um = UPDATE_MODE_FULL;
                 break;
         }
-        if (override_wf != 0) wf = override_wf;
 
         uint32_t marker = ++marker_;
-        if (um == UPDATE_MODE_FULL && flags == 0) {
+        if (um == UPDATE_MODE_FULL) {
             last_full_marker_ = marker;
         }
 
@@ -409,7 +388,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = flags;
+            u.flags = 0;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_MTK, &u) == 0;
@@ -423,7 +402,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = flags;
+            u.flags = 0;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_ZELDA, &u) == 0;
@@ -437,7 +416,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = flags;
+            u.flags = 0;
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_REX, &u) == 0;
@@ -453,7 +432,7 @@ private:
             u.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
             u.hist_gray_waveform_mode = WAVEFORM_MODE_GC16;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = flags;
+            u.flags = 0;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_V1, &u) == 0;
         };
 
@@ -465,7 +444,7 @@ private:
             u.update_mode = um;
             u.update_marker = marker;
             u.temp = TEMP_USE_AMBIENT;
-            u.flags = flags;
+            u.flags = 0;
             return ::ioctl(fb_fd_, MXCFB_SEND_UPDATE_STD, &u) == 0;
         };
 
@@ -499,7 +478,6 @@ private:
         } else {
             try_std();
         }
-        return marker;
     }
 
     int fb_fd_ = -1;

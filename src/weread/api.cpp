@@ -441,11 +441,10 @@ bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<Chapte
     return false;
 }
 
-std::string WeReadApi::fetch_mp_latest_title(const std::string& book_id, int64_t book_version) {
+std::string WeReadApi::fetch_mp_latest_title(const std::string& book_id, int64_t book_version,
+                                             bool allow_network) {
     if (book_id.empty()) return "";
     std::string dir = cfg_.cache_dir() + "/" + book_id;
-    mkdir(cfg_.cache_dir().c_str(), 0755);
-    mkdir(dir.c_str(), 0755);
     std::string cover_meta = dir + "/mp_cover.json";
 
     // 1. Fast path: local cache hit when version matches (or no version provided)
@@ -463,9 +462,24 @@ std::string WeReadApi::fetch_mp_latest_title(const std::string& book_id, int64_t
             }
         }
     }
-    if (!cached_title.empty() && (book_version <= 0 || cached_ver == book_version)) {
+    if (!cached_title.empty() && (!allow_network || book_version <= 0 || cached_ver == book_version)) {
         return cached_title;
     }
+    if (!allow_network) {
+        std::ifstream ifs(chapters_meta_path(book_id));
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            Json j;
+            if (Json::parse(ss.str(), j) && j.is_object() &&
+                j["mp_articles"].is_array() && !j["mp_articles"].as_array().empty()) {
+                return j["mp_articles"].as_array()[0]["title"].as_string();
+            }
+        }
+        return "";
+    }
+    mkdir(cfg_.cache_dir().c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
 
     // Helper to extract the first article title from /web/mp/cover or /web/mp/articles JSON
     auto extract_title = [](const Json& j) -> std::string {

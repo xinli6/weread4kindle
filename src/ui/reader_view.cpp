@@ -2327,10 +2327,9 @@ void ReaderView::render(Canvas& canvas, bool force_full_refresh) {
         render_dict_popup(canvas);
     }
 
-    bool img_transition = (panel_ == PanelMode::None) && (has_images || prev_page_had_images_);
-    bool do_full = force_full_refresh || img_transition || (turns_since_full_ >= cfg_.full_refresh_every);
+    bool do_full = force_full_refresh || (has_images && panel_ == PanelMode::None) ||
+                   (turns_since_full_ >= cfg_.full_refresh_every);
     if (do_full) turns_since_full_ = 0;
-    if (panel_ == PanelMode::None) prev_page_had_images_ = has_images;
 
     if (cfg_.dark_mode) {
         invert_canvas(canvas);

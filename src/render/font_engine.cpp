@@ -100,8 +100,22 @@ bool FontEngine::init(const std::string& preferred_font_path) {
         return false;
     }
 
-    // Load system fallback faces so IPA phonetics (ə ɪ ʊ ʌ ɔ ɒ ɑ ɜ ŋ θ ð ʃ ʒ ˈ ˌ ː),
-    // symbols, and rare CJK glyphs missing from decorative Chinese fonts render crisply!
+    // Fallback faces (IPA phonetics / rare CJK) are loaded lazily on first missing glyph
+    // so cold startup stays instant and uses zero extra RAM during normal Chinese reading.
+    fallbacks_loaded_ = false;
+    return true;
+#else
+    (void)preferred_font_path;
+    log_warn("FontEngine", "Built without FreeType2 (simulator fallback mode)");
+    return true;
+#endif
+}
+
+#ifdef HAVE_FREETYPE
+void FontEngine::ensure_fallbacks_loaded() {
+    if (fallbacks_loaded_ || !ft_lib_) return;
+    fallbacks_loaded_ = true;
+    FT_Library lib = static_cast<FT_Library>(ft_lib_);
     const std::vector<std::string> fb_candidates = {
         "/usr/java/lib/fonts/Code2000.ttf",
         "/usr/java/lib/fonts/Bookerly-Regular.ttf",
@@ -123,13 +137,8 @@ bool FontEngine::init(const std::string& preferred_font_path) {
             if (ft_fallbacks_.size() >= 4) break;
         }
     }
-    return true;
-#else
-    (void)preferred_font_path;
-    log_warn("FontEngine", "Built without FreeType2 (simulator fallback mode)");
-    return true;
-#endif
 }
+#endif
 
 bool FontEngine::reload(const std::string& font_path) {
     shutdown();
@@ -144,6 +153,7 @@ void FontEngine::shutdown() {
         if (fb) FT_Done_Face(static_cast<FT_Face>(fb));
     }
     ft_fallbacks_.clear();
+    fallbacks_loaded_ = false;
     if (ft_face_) {
         FT_Done_Face(static_cast<FT_Face>(ft_face_));
         ft_face_ = nullptr;
@@ -164,6 +174,7 @@ GlyphBitmap FontEngine::rasterize(uint32_t cp, int px, bool bold) {
         FT_UInt gidx = FT_Get_Char_Index(face, cp);
         bool using_fallback = false;
         if (gidx == 0) {
+            ensure_fallbacks_loaded();
             for (void* fb_ptr : ft_fallbacks_) {
                 FT_Face fb = static_cast<FT_Face>(fb_ptr);
                 FT_UInt fidx = FT_Get_Char_Index(fb, cp);

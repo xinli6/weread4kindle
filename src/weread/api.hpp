@@ -164,7 +164,8 @@ public:
     // Fast non-blocking check for locally cached cover (returns empty string if not on disk).
     std::string cached_cover_path(const std::string& book_id, bool hd = false) const;
     // Fetch & cache the latest article title for a WeChat Official Account (MP_WXS_*).
-    std::string fetch_mp_latest_title(const std::string& book_id, int64_t book_version = 0);
+    std::string fetch_mp_latest_title(const std::string& book_id, int64_t book_version = 0,
+                                      bool allow_network = true);
 
     bool is_chapter_cached(const std::string& book_id, int chapter_uid, const std::string& review_id = "") const;
     int count_cached_chapters(const std::string& book_id, const std::vector<ChapterInfo>& chapters) const;

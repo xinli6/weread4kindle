@@ -64,9 +64,11 @@ private:
     GlyphBitmap rasterize(uint32_t cp, int px, bool bold);
 
 #ifdef HAVE_FREETYPE
+    void ensure_fallbacks_loaded();
     void* ft_lib_ = nullptr;
     void* ft_face_ = nullptr;
     std::vector<void*> ft_fallbacks_;
+    bool fallbacks_loaded_ = false;
     int current_px_ = 0;
 #endif
     std::string loaded_path_;

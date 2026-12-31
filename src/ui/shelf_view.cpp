@@ -256,14 +256,16 @@ void ShelfView::draw_mp_cover(Canvas& canvas, const BookItem& b, int cx, int cy,
                         first_ch, std::max(24, diam / 2), 60, true);
     }
 
-    // Latest article title (cached per book_id; auto-refreshes when book.version updates)
+    // Latest article title (non-blocking local cache during normal render; network only on manual refresh)
     std::string latest_title;
     auto mit = mp_title_cache_.find(b.book_id);
     if (mit != mp_title_cache_.end()) {
         latest_title = mit->second;
     } else {
-        latest_title = api_.fetch_mp_latest_title(b.book_id, b.version);
-        mp_title_cache_[b.book_id] = latest_title;
+        latest_title = api_.fetch_mp_latest_title(b.book_id, b.version, allow_mp_net_refresh_);
+        if (!latest_title.empty() || allow_mp_net_refresh_) {
+            mp_title_cache_[b.book_id] = latest_title;
+        }
     }
     if (latest_title.empty()) latest_title = b.title;
 
@@ -478,6 +480,7 @@ ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_boo
             } else if (ev.x >= btn_me_x - 6 && ev.x < btn_refresh_x - 6) {
                 return ShelfAction::OpenProfile;
             } else if (ev.x >= btn_refresh_x - 6 && ev.x < btn_quit_x - 6) {
+                allow_mp_net_refresh_ = true;
                 reload();
                 if (status_msg_.find("-2012") != std::string::npos) return ShelfAction::NeedLogin;
             } else if (ev.x >= btn_quit_x - 6) {
@@ -901,6 +904,8 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
         int nw = font_.measure_width("下一页 ›", 28);
         font_.draw_text(canvas, W - 56 - nw, H - 30, "下一页 ›", 28, 0);
     }
+
+    allow_mp_net_refresh_ = false;
 
     // Use QualityPartial for background download progress ticks so covers don't flash black!
     bool do_partial = partial_refresh_next_ && !full_refresh;
