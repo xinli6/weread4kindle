@@ -39,6 +39,7 @@ private:
     void reload(bool prefer_cache = false);
     int total_pages() const;
     void open_book_detail(const BookItem& book);
+    void toggle_book_pin(const std::string& book_id);
     void render_book_detail(Canvas& canvas, Display& display, bool full_refresh);
     void draw_mp_cover(Canvas& canvas, const BookItem& b, int cx, int cy, int cover_w, int cover_h);
 

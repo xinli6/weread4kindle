@@ -139,19 +139,47 @@ void ShelfView::bump_book_to_top(const std::string& book_id) {
     api_.touch_book_read_time(book_id, now);
     for (size_t i = 0; i < books_.size(); ++i) {
         if (books_[i].book_id == book_id) {
-            BookItem item = std::move(books_[i]);
-            item.read_update_time = now;
-            if (i > 0) {
-                books_.erase(books_.begin() + static_cast<ptrdiff_t>(i));
-                books_.insert(books_.begin(), std::move(item));
-            } else {
-                books_[0] = std::move(item);
+            books_[i].read_update_time = now;
+            sort_bookshelf(books_);
+            size_t new_idx = 0;
+            for (size_t j = 0; j < books_.size(); ++j) {
+                if (books_[j].book_id == book_id) { new_idx = j; break; }
             }
-            page_ = 0;
+            page_ = static_cast<int>(new_idx) / std::max(1, items_per_page());
             dirty_ = true;
             return;
         }
     }
+    dirty_ = true;
+}
+
+void ShelfView::toggle_book_pin(const std::string& book_id) {
+    if (book_id.empty()) return;
+    int64_t now = static_cast<int64_t>(std::time(nullptr));
+    bool new_pinned = !detail_shelf_book_.is_top;
+    api_.set_book_pinned(book_id, new_pinned, now);
+
+    detail_shelf_book_.is_top = new_pinned;
+    detail_shelf_book_.pinned_at = new_pinned ? now : 0;
+    detail_info_.book.is_top = new_pinned;
+    detail_info_.book.pinned_at = detail_shelf_book_.pinned_at;
+
+    for (auto& b : books_) {
+        if (b.book_id == book_id) {
+            b.is_top = new_pinned;
+            b.pinned_at = detail_shelf_book_.pinned_at;
+            break;
+        }
+    }
+    sort_bookshelf(books_);
+    if (new_pinned) {
+        page_ = 0;
+    } else if (page_ >= total_pages()) {
+        page_ = std::max(0, total_pages() - 1);
+    }
+
+    dl_toast_ = (new_pinned ? "已置顶《" : "已取消置顶《") + detail_shelf_book_.title + "》";
+    dl_toast_until_ = now + 4;
     dirty_ = true;
 }
 
@@ -316,6 +344,8 @@ void ShelfView::open_book_detail(const BookItem& book) {
         detail_info_.book.chapter_idx = book.chapter_idx;
         detail_info_.book.chapter_offset = book.chapter_offset;
         detail_info_.book.reading_time_sec = book.reading_time_sec;
+        detail_info_.book.is_top = book.is_top;
+        detail_info_.book.pinned_at = book.pinned_at;
         if (detail_info_.book.title.empty()) detail_info_.book.title = book.title;
         if (detail_info_.book.author.empty()) detail_info_.book.author = book.author;
         if (detail_info_.book.cover_url.empty()) detail_info_.book.cover_url = book.cover_url;
@@ -381,7 +411,12 @@ ShelfAction ShelfView::handle_event(const InputEvent& ev, BookItem& selected_boo
         }
         if (ev.type == EventType::Tap) {
             if (ev.y < 114) {
-                if (ev.x < 280) { detail_open_ = false; dirty_ = true; }
+                if (ev.x < 280) {
+                    detail_open_ = false;
+                    dirty_ = true;
+                } else if (ev.x >= W - 40 - 168 - 20) {
+                    toggle_book_pin(detail_shelf_book_.book_id);
+                }
                 return ShelfAction::None;
             }
             // Three side-by-side buttons (y: 496..584): [继续阅读] | [离线下载] | [查看目录 / 返回简介]
@@ -519,6 +554,24 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
     std::string hdr = "书籍详情";
     int hw = font_.measure_width(hdr, 36, true);
     font_.draw_text(canvas, (W - hw) / 2, 74, hdr, 36, 0, true);
+
+    // Top-right Pin / Unpin toggle button
+    const int pin_btn_w = 168;
+    const int pin_btn_h = 60;
+    const int pin_btn_x = W - 40 - pin_btn_w;
+    const int pin_btn_y = 28;
+    if (detail_shelf_book_.is_top) {
+        canvas.fill_rect(pin_btn_x, pin_btn_y, pin_btn_w, pin_btn_h, 0);
+        const std::string plbl = "取消置顶";
+        int plw = font_.measure_width(plbl, 28, true);
+        font_.draw_text(canvas, pin_btn_x + (pin_btn_w - plw) / 2, pin_btn_y + 40, plbl, 28, 255, true);
+    } else {
+        canvas.stroke_rect(pin_btn_x, pin_btn_y, pin_btn_w, pin_btn_h, 2, 0);
+        const std::string plbl = "置顶书架";
+        int plw = font_.measure_width(plbl, 28, true);
+        font_.draw_text(canvas, pin_btn_x + (pin_btn_w - plw) / 2, pin_btn_y + 40, plbl, 28, 0, true);
+    }
+
     canvas.fill_rect(0, 114, W, 3, 0);
 
     // Cover (left) + metadata (right) — cache decoded HD cover in memory so progress redraws are instant!
@@ -551,6 +604,17 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
         }
     }
     canvas.stroke_rect(cov_x, cov_y, cov_w, cov_h, 2, 40);
+    if (detail_shelf_book_.is_top) {
+        const std::string pin_lbl = "置顶";
+        int pw = font_.measure_width(pin_lbl, 20, true);
+        int pill_w = pw + 18;
+        int pill_h = 30;
+        int px = cov_x + cov_w - pill_w - 6;
+        int py = cov_y + 6;
+        canvas.fill_rect(px - 1, py - 1, pill_w + 2, pill_h + 2, 255);
+        canvas.fill_rect(px, py, pill_w, pill_h, 0);
+        font_.draw_text(canvas, px + 9, py + 22, pin_lbl, 20, 255, true);
+    }
 
     int tx = cov_x + cov_w + 36;
     int tw_max = W - tx - 48;
@@ -707,6 +771,7 @@ void ShelfView::render_book_detail(Canvas& canvas, Display& display, bool full_r
         }
     }
 
+    partial_refresh_next_ = false;
     display.present(canvas.data(), full_refresh ? RefreshMode::FullFlash : RefreshMode::QualityPartial);
 }
 
@@ -819,6 +884,20 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
             // Crisp cover frame border
             canvas.stroke_rect(cx, cy, cover_w, cover_h, 2, 30);
 
+            // Pinned badge in top-right corner of cover (high-contrast white-outlined black pill)
+            int pin_pill_w = 0;
+            if (b.is_top) {
+                const std::string pin_lbl = "置顶";
+                int pw = font_.measure_width(pin_lbl, 20, true);
+                pin_pill_w = pw + 18;
+                int pill_h = 30;
+                int px = cx + cover_w - pin_pill_w - 6;
+                int py = cy + 6;
+                canvas.fill_rect(px - 1, py - 1, pin_pill_w + 2, pill_h + 2, 255);
+                canvas.fill_rect(px, py, pin_pill_w, pill_h, 0);
+                font_.draw_text(canvas, px + 9, py + 22, pin_lbl, 20, 255, true);
+            }
+
             // Offline / live background download badge in top-left corner of cover
             auto dl_st = download_mgr_.status_for(b.book_id);
             std::string dl_badge;
@@ -833,7 +912,8 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
             }
             if (!dl_badge.empty()) {
                 int bw = font_.measure_width(dl_badge, 20);
-                int pill_w = std::min(cover_w - 12, bw + 16);
+                int max_dl_w = b.is_top ? std::max(40, cover_w - pin_pill_w - 18) : (cover_w - 12);
+                int pill_w = std::min(max_dl_w, bw + 16);
                 int pill_h = 30;
                 canvas.fill_rect(cx + 6, cy + 6, pill_w, pill_h, 0);
                 font_.draw_text_clipped(canvas, cx + 14, cy + 28, pill_w - 12, dl_badge, 20, 255);
@@ -886,7 +966,7 @@ void ShelfView::render(Canvas& canvas, Display& display, bool full_refresh) {
             footer_hint += " (+" + std::to_string(dl_sum.queued_count) + "本排队)";
         }
     } else {
-        footer_hint = "提示：长按书籍封面可看简介与离线下载";
+        footer_hint = "提示：长按书籍封面可查看简介、置顶与离线下载";
     }
     int fhw = font_.measure_width(footer_hint, 22);
     font_.draw_text_clipped(canvas, std::max(40, (W - fhw) / 2), H - 76, W - 80, footer_hint, 22,

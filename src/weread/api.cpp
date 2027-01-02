@@ -25,6 +25,19 @@ bool file_nonempty(const std::string& p) {
 }
 } // namespace
 
+void sort_bookshelf(std::vector<BookItem>& books) {
+    std::stable_sort(books.begin(), books.end(), [](const BookItem& a, const BookItem& b) {
+        if (a.is_top != b.is_top) return a.is_top;
+        if (a.is_top) {
+            int64_t ka = std::max(a.read_update_time, a.pinned_at);
+            int64_t kb = std::max(b.read_update_time, b.pinned_at);
+            if (ka != kb) return ka > kb;
+            if (a.pinned_at != b.pinned_at) return a.pinned_at > b.pinned_at;
+        }
+        return a.read_update_time > b.read_update_time;
+    });
+}
+
 WeReadApi::WeReadApi(HttpClient& http, const AppConfig& cfg)
     : http_(http), cfg_(cfg) {}
 
@@ -172,6 +185,8 @@ bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err, bo
         item.format = b["format"].as_string("epub");
         item.version = b["version"].as_int64(0);
         item.read_update_time = b["readUpdateTime"].as_int64(0);
+        const Json& top_v = b["isTop"];
+        item.is_top = top_v.is_bool() ? top_v.as_bool(false) : (top_v.as_int(0) != 0);
         if (auto it = prog_map.find(item.book_id); it != prog_map.end()) {
             const Json& p = *(it->second);
             item.progress_pct = p["progress"].as_int(0);
@@ -201,9 +216,32 @@ bool WeReadApi::fetch_bookshelf(std::vector<BookItem>& out, std::string* err, bo
         }
     }
 
-    std::sort(out.begin(), out.end(), [](const BookItem& a, const BookItem& b) {
-        return a.read_update_time > b.read_update_time;
-    });
+    // Merge local pinned_books.json overrides (supports offline pin/unpin on Kindle alongside cloud isTop)
+    {
+        std::ifstream pifs(cfg_.data_dir + "/pinned_books.json");
+        if (pifs.is_open()) {
+            std::ostringstream pss;
+            pss << pifs.rdbuf();
+            Json pj;
+            if (Json::parse(pss.str(), pj) && pj.is_object()) {
+                for (auto& item : out) {
+                    if (!pj.contains(item.book_id)) continue;
+                    const Json& entry = pj[item.book_id];
+                    if (entry.is_object()) {
+                        if (entry["pinned"].is_bool()) {
+                            item.is_top = entry["pinned"].as_bool(false);
+                        }
+                        item.pinned_at = item.is_top ? entry["ts"].as_int64(0) : 0;
+                    } else if (entry.is_bool()) {
+                        item.is_top = entry.as_bool(false);
+                        item.pinned_at = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    sort_bookshelf(out);
     log_info("WeReadApi", "Fetched bookshelf: " + std::to_string(out.size()) + " books" + (from_cache ? " (cached)" : ""));
     return true;
 }
@@ -223,6 +261,29 @@ void WeReadApi::touch_book_read_time(const std::string& book_id, int64_t ts) con
     j[book_id] = ts;
     std::ofstream ofs(path);
     if (ofs.is_open()) ofs << j.dump();
+}
+
+bool WeReadApi::set_book_pinned(const std::string& book_id, bool pinned, int64_t ts) const {
+    if (book_id.empty()) return false;
+    if (ts <= 0) ts = static_cast<int64_t>(std::time(nullptr));
+    std::string path = cfg_.data_dir + "/pinned_books.json";
+    Json j = Json::object();
+    std::ifstream ifs(path);
+    if (ifs.is_open()) {
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        Json parsed;
+        if (Json::parse(ss.str(), parsed) && parsed.is_object()) j = std::move(parsed);
+    }
+    Json entry = Json::object();
+    entry["pinned"] = pinned;
+    entry["ts"] = pinned ? ts : static_cast<int64_t>(0);
+    j[book_id] = std::move(entry);
+    std::ofstream ofs(path);
+    if (!ofs.is_open()) return false;
+    ofs << j.dump();
+    log_info("WeReadApi", std::string(pinned ? "Pinned" : "Unpinned") + " book " + book_id);
+    return ofs.good();
 }
 
 bool WeReadApi::fetch_mp_articles(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err) {

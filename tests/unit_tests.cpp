@@ -6,8 +6,11 @@
 #include "render/pdf_writer.hpp"
 #include "render/qrcode.hpp"
 #include "ui/pinyin_engine.hpp"
+#include "ui/shelf_view.hpp"
+#include "weread/api.hpp"
 #include "weread/crypto.hpp"
 #include "weread/dict_service.hpp"
+#include "weread/download_manager.hpp"
 #include "weread/http_client.hpp"
 #include "weread/sync.hpp"
 #include <algorithm>
@@ -338,6 +341,64 @@ int main() {
         EXPECT(raw.rfind("%PDF-1.4", 0) == 0);
         EXPECT(raw.find("/Count 2") != std::string::npos);
         EXPECT(raw.find("%%EOF") != std::string::npos);
+    }
+
+    // 12. Bookshelf pinning (cloud isTop, local pin/unpin override, sorting & bump_book_to_top)
+    {
+        const std::string dir = "/tmp/weread4kindle_pin_test";
+        ::mkdir(dir.c_str(), 0755);
+        std::remove((dir + "/pinned_books.json").c_str());
+        std::remove((dir + "/recent_reads.json").c_str());
+        {
+            std::ofstream ofs(dir + "/bookshelf_cache.json");
+            ofs << R"({
+                "books": [
+                    {"bookId":"b_recent","title":"Recent Unpinned","author":"A","readUpdateTime":2000},
+                    {"bookId":"b_cloud_pin","title":"Cloud Pinned","author":"B","readUpdateTime":1000,"isTop":true},
+                    {"bookId":"b_old","title":"Old Unpinned","author":"C","readUpdateTime":500}
+                ],
+                "bookProgress": []
+            })";
+        }
+
+        wr::AppConfig cfg;
+        cfg.data_dir = dir;
+        wr::HttpClient http;
+        wr::WeReadApi api(http, cfg);
+
+        // Cloud isTop book sorts before newer unpinned book
+        std::vector<wr::BookItem> books;
+        EXPECT(api.fetch_bookshelf(books, nullptr, true));
+        EXPECT(books.size() == 3);
+        EXPECT(books[0].book_id == "b_cloud_pin" && books[0].is_top);
+        EXPECT(books[1].book_id == "b_recent" && !books[1].is_top);
+        EXPECT(books[2].book_id == "b_old" && !books[2].is_top);
+
+        // Local pin promotes b_old to slot #1 ahead of b_cloud_pin
+        EXPECT(api.set_book_pinned("b_old", true, 3000));
+        EXPECT(api.fetch_bookshelf(books, nullptr, true));
+        EXPECT(books[0].book_id == "b_old" && books[0].is_top);
+        EXPECT(books[1].book_id == "b_cloud_pin" && books[1].is_top);
+        EXPECT(books[2].book_id == "b_recent" && !books[2].is_top);
+
+        // Local unpin overrides cloud isTop: true
+        EXPECT(api.set_book_pinned("b_cloud_pin", false, 3100));
+        EXPECT(api.fetch_bookshelf(books, nullptr, true));
+        EXPECT(books[0].book_id == "b_old" && books[0].is_top);
+        EXPECT(books[1].book_id == "b_recent" && !books[1].is_top);
+        EXPECT(books[2].book_id == "b_cloud_pin" && !books[2].is_top);
+
+        // ShelfView::bump_book_to_top keeps pinned b_old at slot 0 when reading unpinned b_cloud_pin
+        wr::DownloadManager dl_mgr(api);
+        wr::FontEngine font;
+        wr::ShelfView shelf(api, dl_mgr, font);
+        shelf.enter(true);
+        shelf.bump_book_to_top("b_cloud_pin");
+        EXPECT(shelf.books().size() == 3);
+        EXPECT(shelf.books()[0].book_id == "b_old" && shelf.books()[0].is_top);
+        EXPECT(shelf.books()[1].book_id == "b_cloud_pin" && !shelf.books()[1].is_top);
+        EXPECT(shelf.books()[2].book_id == "b_recent" && !shelf.books()[2].is_top);
+        dl_mgr.stop();
     }
 
     std::cout << "ALL UNIT TESTS PASSED!\n";

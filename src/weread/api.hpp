@@ -23,7 +23,13 @@ struct BookItem {
     int chapter_offset = 0;
     int64_t reading_time_sec = 0;
     int64_t read_update_time = 0;
+    bool is_top = false;         // Pinned to top of bookshelf (cloud isTop or local override)
+    int64_t pinned_at = 0;       // Timestamp when pinned locally (0 if cloud-only or unpinned)
 };
+
+// Sort bookshelf items: pinned books first (by max(read_update_time, pinned_at) desc),
+// followed by unpinned books (by read_update_time desc).
+void sort_bookshelf(std::vector<BookItem>& books);
 
 struct ChapterInfo {
     int chapter_uid = 0;
@@ -156,6 +162,7 @@ public:
 
     bool fetch_bookshelf(std::vector<BookItem>& out, std::string* err = nullptr, bool prefer_cache = false);
     void touch_book_read_time(const std::string& book_id, int64_t ts = 0) const;
+    bool set_book_pinned(const std::string& book_id, bool pinned, int64_t ts = 0) const;
     bool fetch_chapters(const std::string& book_id, std::vector<ChapterInfo>& out, std::string* err = nullptr);
     bool fetch_chapter_content(const std::string& book_id, int chapter_uid, const std::string& format,
                                std::string& out_html, std::string* err = nullptr,
